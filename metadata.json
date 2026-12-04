@@ -1,0 +1,6 @@
+{
+  "name": "Blind Race",
+  "description": "Multiplayer 2D open-world memory car racing game. Memorize the map in 10 seconds, then race blind to the destination.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
