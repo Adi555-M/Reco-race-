@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { soundEngine } from '../audio/soundEngine.ts';
+import { CloudRelayClient } from '../net/cloudRelay.ts';
 import type {
   ActiveRaceEvent,
   BubbleKind,
@@ -42,12 +43,40 @@ export interface NavCalloutBanner {
   expiresAt: number;
 }
 
+async function hasSameOriginWsBackend(): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1200);
+  try {
+    const res = await fetch('/api/health', {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (!res.ok) return false;
+    const ct = res.headers.get('content-type') || '';
+    if (!ct.includes('application/json')) return false;
+    const data = (await res.json()) as { ok?: unknown };
+    return Boolean(data && data.ok === true);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function useGameSocket() {
   const wsRef = useRef<WebSocket | null>(null);
+  const relayRef = useRef<CloudRelayClient | null>(null);
+  const transportModeRef = useRef<'probing' | 'ws' | 'relay'>('probing');
+  const everOpenedWsRef = useRef(false);
+  const unmountedRef = useRef(false);
+
   const playerIdRef = useRef<string | null>(null);
   const roomCodeRef = useRef<string | null>(null);
   const intentionalLeaveRef = useRef(false);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingQueueRef = useRef<ClientMessage[]>([]);
+  const pendingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const clockOffsetRef = useRef(0);
   const lastEventIdRef = useRef<string | null>(null);
 
@@ -72,37 +101,8 @@ export function useGameSocket() {
     }, 3000);
   }, []);
 
-  const connectSocket = useCallback(() => {
-    if (wsRef.current && (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING)) {
-      return;
-    }
-
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-    wsRef.current = ws;
-
-    ws.onopen = () => {
-      setConnected(true);
-      setError(null);
-      if (roomCodeRef.current && playerIdRef.current && !intentionalLeaveRef.current) {
-        ws.send(
-          JSON.stringify({
-            type: 'room:rejoin',
-            code: roomCodeRef.current,
-            playerId: playerIdRef.current,
-          } satisfies ClientMessage)
-        );
-      }
-    };
-
-    ws.onmessage = (event) => {
-      let msg: ServerMessage;
-      try {
-        msg = JSON.parse(event.data as string) as ServerMessage;
-      } catch {
-        return;
-      }
-
+  const handleServerMessage = useCallback(
+    (msg: ServerMessage) => {
       if (msg.type === 'session:welcome') {
         const offset = msg.room.serverNow - Date.now();
         clockOffsetRef.current = offset;
@@ -210,44 +210,190 @@ export function useGameSocket() {
       } else if (msg.type === 'room:error') {
         setError(msg.message);
       }
-    };
+    },
+    [addToast]
+  );
 
-    ws.onclose = () => {
-      setConnected(false);
-      if (!intentionalLeaveRef.current && roomCodeRef.current && playerIdRef.current) {
-        reconnectTimerRef.current = setTimeout(() => {
-          connectSocket();
-        }, 1200);
+  const flushPendingQueue = useCallback(() => {
+    if (pendingTimerRef.current) {
+      clearTimeout(pendingTimerRef.current);
+      pendingTimerRef.current = null;
+    }
+    const queue = pendingQueueRef.current;
+    if (queue.length === 0) return;
+    pendingQueueRef.current = [];
+
+    if (transportModeRef.current === 'ws' && wsRef.current?.readyState === WebSocket.OPEN) {
+      for (const m of queue) {
+        wsRef.current.send(JSON.stringify(m));
       }
-    };
-  }, [addToast]);
+    } else if (transportModeRef.current === 'relay' && relayRef.current?.isConnected()) {
+      for (const m of queue) {
+        relayRef.current.sendMessage(m);
+      }
+    } else {
+      pendingQueueRef.current = queue;
+    }
+  }, []);
 
-  useEffect(() => {
-    connectSocket();
-    return () => {
-      intentionalLeaveRef.current = true;
-      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
-      wsRef.current?.close();
-    };
-  }, [connectSocket]);
+  const startCloudRelay = useCallback(() => {
+    if (unmountedRef.current || relayRef.current) return;
+    if (wsRef.current) {
+      wsRef.current.onopen = null;
+      wsRef.current.onmessage = null;
+      wsRef.current.onclose = null;
+      wsRef.current.onerror = null;
+      try {
+        wsRef.current.close();
+      } catch {
+        // Ignore
+      }
+      wsRef.current = null;
+    }
 
-  const sendMsg = useCallback(
-    (msg: ClientMessage) => {
-      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-        connectSocket();
-        const check = setInterval(() => {
-          if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-            clearInterval(check);
-            wsRef.current.send(JSON.stringify(msg));
-          }
-        }, 80);
-        setTimeout(() => clearInterval(check), 3000);
+    transportModeRef.current = 'relay';
+    const relay = new CloudRelayClient({
+      onConnectionChange: (isConn) => {
+        if (unmountedRef.current) return;
+        setConnected(isConn);
+        if (isConn) {
+          setError(null);
+          flushPendingQueue();
+        }
+      },
+      onServerMessage: (msg) => {
+        if (unmountedRef.current) return;
+        handleServerMessage(msg);
+      },
+    });
+    relayRef.current = relay;
+    relay.connect();
+  }, [flushPendingQueue, handleServerMessage]);
+
+  const connectWebSocket = useCallback(
+    (wsUrl: string, allowRelayFallback: boolean) => {
+      if (unmountedRef.current) return;
+      if (
+        wsRef.current &&
+        (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING)
+      ) {
         return;
       }
-      wsRef.current.send(JSON.stringify(msg));
+
+      transportModeRef.current = 'ws';
+      const ws = new WebSocket(wsUrl);
+      wsRef.current = ws;
+      let openedThisSocket = false;
+
+      ws.onopen = () => {
+        if (unmountedRef.current || wsRef.current !== ws) return;
+        openedThisSocket = true;
+        everOpenedWsRef.current = true;
+        setConnected(true);
+        setError(null);
+        flushPendingQueue();
+        if (roomCodeRef.current && playerIdRef.current && !intentionalLeaveRef.current) {
+          ws.send(
+            JSON.stringify({
+              type: 'room:rejoin',
+              code: roomCodeRef.current,
+              playerId: playerIdRef.current,
+            } satisfies ClientMessage)
+          );
+        }
+      };
+
+      ws.onmessage = (event) => {
+        if (unmountedRef.current) return;
+        let msg: ServerMessage;
+        try {
+          msg = JSON.parse(event.data as string) as ServerMessage;
+        } catch {
+          return;
+        }
+        handleServerMessage(msg);
+      };
+
+      ws.onclose = () => {
+        if (unmountedRef.current || wsRef.current !== ws) return;
+        setConnected(false);
+        wsRef.current = null;
+
+        // If same-origin WS failed before ever opening (e.g. reverse proxy without WS upgrade), switch to Cloud Relay
+        if (!openedThisSocket && !everOpenedWsRef.current && allowRelayFallback) {
+          startCloudRelay();
+          return;
+        }
+
+        if (!intentionalLeaveRef.current) {
+          reconnectTimerRef.current = setTimeout(() => {
+            connectWebSocket(wsUrl, allowRelayFallback);
+          }, 1400);
+        }
+      };
     },
-    [connectSocket]
+    [flushPendingQueue, handleServerMessage, startCloudRelay]
   );
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    intentionalLeaveRef.current = false;
+
+    const customWsUrl = (import.meta.env.VITE_WS_URL as string | undefined)?.trim();
+
+    (async () => {
+      if (customWsUrl) {
+        connectWebSocket(customWsUrl, false);
+        return;
+      }
+
+      const hasLocalBackend = await hasSameOriginWsBackend();
+      if (unmountedRef.current) return;
+
+      if (hasLocalBackend) {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        connectWebSocket(`${proto}//${window.location.host}/ws`, true);
+      } else {
+        // Static/serverless deployment (e.g. Vercel): use Cloud Relay directly
+        startCloudRelay();
+      }
+    })();
+
+    return () => {
+      unmountedRef.current = true;
+      intentionalLeaveRef.current = true;
+      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      if (pendingTimerRef.current) clearTimeout(pendingTimerRef.current);
+      wsRef.current?.close();
+      wsRef.current = null;
+      relayRef.current?.destroy();
+      relayRef.current = null;
+    };
+  }, [connectWebSocket, startCloudRelay]);
+
+  const sendMsg = useCallback((msg: ClientMessage) => {
+    if (transportModeRef.current === 'ws' && wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify(msg));
+      return;
+    }
+    if (transportModeRef.current === 'relay' && relayRef.current?.isConnected()) {
+      relayRef.current.sendMessage(msg);
+      return;
+    }
+
+    // Queue high-level lobby/room actions briefly while connecting; drop transient 20Hz position frames
+    if (msg.type === 'race:update') return;
+    pendingQueueRef.current = [...pendingQueueRef.current.slice(-4), msg];
+    if (!pendingTimerRef.current) {
+      pendingTimerRef.current = setTimeout(() => {
+        pendingTimerRef.current = null;
+        if (pendingQueueRef.current.length > 0) {
+          pendingQueueRef.current = [];
+          setError('Unable to reach multiplayer server. Please check your connection and try again.');
+        }
+      }, 6500);
+    }
+  }, []);
 
   const createRoom = useCallback(
     (name: string, colorId: string, carType: CarType = 'sport', isPublic = false, gameMode: GameMode = 'ffa') => {
@@ -278,7 +424,16 @@ export function useGameSocket() {
 
   const leaveRoom = useCallback(() => {
     intentionalLeaveRef.current = true;
-    sendMsg({ type: 'room:leave' });
+    pendingQueueRef.current = [];
+    if (pendingTimerRef.current) {
+      clearTimeout(pendingTimerRef.current);
+      pendingTimerRef.current = null;
+    }
+    if (transportModeRef.current === 'relay') {
+      relayRef.current?.sendMessage({ type: 'room:leave' });
+    } else if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'room:leave' } satisfies ClientMessage));
+    }
     roomCodeRef.current = null;
     playerIdRef.current = null;
     setRoom(null);
@@ -289,7 +444,7 @@ export function useGameSocket() {
     setTimeout(() => {
       intentionalLeaveRef.current = false;
     }, 300);
-  }, [sendMsg]);
+  }, []);
 
   return {
     connected,
