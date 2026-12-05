@@ -224,7 +224,45 @@ class SoundEngine {
     });
   }
 
-  public playEventAlert(kind: 'fog' | 'low_grip' | 'speed_boost' | 'reverse_controls'): void {
+  public playBounce(): void {
+    if (!this.enabled) return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(210, now);
+    osc.frequency.exponentialRampToValueAtTime(640, now + 0.18);
+    gain.gain.setValueAtTime(0.12, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.24);
+  }
+
+  public playSwap(): void {
+    if (!this.enabled) return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    [380, 760, 440, 880].forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      const t = now + idx * 0.055;
+      osc.frequency.setValueAtTime(freq, t);
+      gain.gain.setValueAtTime(0.12, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.15);
+    });
+  }
+
+  public playEventAlert(kind: string): void {
     if (!this.enabled) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
@@ -234,6 +272,14 @@ class SoundEngine {
         ? [523.25, 659.25, 987.77]
         : kind === 'reverse_controls'
         ? [620, 415, 580]
+        : kind === 'swap_positions'
+        ? [392, 659.25, 523.25, 880]
+        : kind === 'bouncy_cars'
+        ? [330, 523.25, 783.99]
+        : kind === 'ghost_car'
+        ? [311.13, 293.66, 370]
+        : kind === 'road_block' || kind === 'traffic_surge'
+        ? [440, 349.23, 440]
         : kind === 'low_grip'
         ? [493.88, 392]
         : [330, 293.66];

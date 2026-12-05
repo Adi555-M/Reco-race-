@@ -5,8 +5,10 @@ import type {
   BuildingObstacle,
   CameraMode,
   CarType,
+  FakeFinishSpot,
   GameMap,
   RaceEventType,
+  RoadBlockBarrier,
   RoadEdge,
   TreeObstacle,
 } from '../shared/types.ts';
@@ -354,6 +356,7 @@ export interface PerspectiveRenderParams {
   map: GameMap;
   geom: SceneGeometry;
   car: { x: number; y: number; angle: number; speed: number };
+  carZ?: number;
   carColorId: string;
   carType?: CarType;
   carName: string;
@@ -370,6 +373,9 @@ export interface PerspectiveRenderParams {
   boostActive?: boolean;
   localBubble?: { kind: BubbleKind; text: string } | null;
   activeEventType?: RaceEventType | null;
+  fakeFinishes?: FakeFinishSpot[];
+  triggeredFakeFinishIds?: Set<string>;
+  roadBlocks?: RoadBlockBarrier[];
 }
 
 export function renderPerspectiveScene(params: PerspectiveRenderParams) {
@@ -380,6 +386,7 @@ export function renderPerspectiveScene(params: PerspectiveRenderParams) {
     map,
     geom,
     car,
+    carZ = 0,
     carColorId,
     carType = 'sport',
     steerDir,
@@ -395,19 +402,23 @@ export function renderPerspectiveScene(params: PerspectiveRenderParams) {
     boostActive = false,
     localBubble = null,
     activeEventType = null,
+    fakeFinishes = [],
+    triggeredFakeFinishIds,
+    roadBlocks = [],
   } = params;
 
   const pal = BIOME_SCENE_PALETTE[map.biome];
   const isCockpit = cameraMode === 'cockpit';
   const isHood = cameraMode === 'hood';
-  const horizonY = height * (isHood ? 0.365 : 0.39);
+  const zLift = Math.max(0, carZ);
+  const horizonY = height * (isHood ? 0.365 : 0.39) + Math.min(34, zLift * 0.28);
   const focal = Math.max(255, Math.min(width, height) * 0.95);
 
   const cosA = Math.cos(car.angle);
   const sinA = Math.sin(car.angle);
 
   const camBack = isCockpit ? -4 : isHood ? -14 : 58;
-  const camHeight = isCockpit ? 15 : isHood ? 14 : 28;
+  const camHeight = (isCockpit ? 15 : isHood ? 14 : 28) + zLift * 0.95;
   const camX = car.x - cosA * camBack;
   const camY = car.y - sinA * camBack;
 
@@ -456,6 +467,9 @@ export function renderPerspectiveScene(params: PerspectiveRenderParams) {
     ctx.rotate(bankAngle);
     ctx.scale(1.035, 1.035);
     ctx.translate(-width * 0.5, -horizonY);
+  }
+  if (activeEventType === 'fog') {
+    ctx.filter = 'blur(3px)';
   }
 
   // 1. Bright Sunny Sky + Sun + Soft Clouds + Bright Rolling Hills
@@ -525,7 +539,7 @@ export function renderPerspectiveScene(params: PerspectiveRenderParams) {
   ctx.fillStyle = pal.ground;
   ctx.fillRect(-40, horizonY, width + 80, height - horizonY + 40);
 
-  const VIEW_DIST = 640;
+  const VIEW_DIST = zLift > 14 ? 980 : 640;
   const VIEW_DIST_SQ = VIEW_DIST * VIEW_DIST;
 
   const drawQuad = (q: WorldQuad, wz = 0) => {
@@ -730,7 +744,8 @@ export function renderPerspectiveScene(params: PerspectiveRenderParams) {
   // Destination ground pad
   {
     const d = map.destination;
-    if (Math.hypot(d.x - camX, d.y - camY) < VIEW_DIST) {
+    const padMaxDist = zLift > 14 ? 2200 : VIEW_DIST;
+    if (Math.hypot(d.x - camX, d.y - camY) < padMaxDist) {
       drawWorldPoly(
         [
           { x: d.x - d.r, y: d.y - d.r, z: 0.5 },
@@ -750,6 +765,30 @@ export function renderPerspectiveScene(params: PerspectiveRenderParams) {
         '#E11D48'
       );
     }
+  }
+
+  // Fake Finish ground pads (looks identical to destination until triggered)
+  for (const ff of fakeFinishes) {
+    if (Math.hypot(ff.x - camX, ff.y - camY) >= VIEW_DIST) continue;
+    const isExposed = triggeredFakeFinishIds?.has(ff.id) ?? false;
+    drawWorldPoly(
+      [
+        { x: ff.x - ff.r, y: ff.y - ff.r, z: 0.5 },
+        { x: ff.x + ff.r, y: ff.y - ff.r, z: 0.5 },
+        { x: ff.x + ff.r, y: ff.y + ff.r, z: 0.5 },
+        { x: ff.x - ff.r, y: ff.y + ff.r, z: 0.5 },
+      ],
+      '#FFFFFF'
+    );
+    drawWorldPoly(
+      [
+        { x: ff.x - ff.r * 0.65, y: ff.y - ff.r * 0.65, z: 0.6 },
+        { x: ff.x + ff.r * 0.65, y: ff.y - ff.r * 0.65, z: 0.6 },
+        { x: ff.x + ff.r * 0.65, y: ff.y + ff.r * 0.65, z: 0.6 },
+        { x: ff.x - ff.r * 0.65, y: ff.y + ff.r * 0.65, z: 0.6 },
+      ],
+      isExposed ? '#D97706' : '#E11D48'
+    );
   }
 
   // 5. Gather & Depth-Sort 3D Buildings, Trees/Streetlights, Finish Arch, Checkpoint, Remote & Traffic Cars
@@ -827,7 +866,8 @@ export function renderPerspectiveScene(params: PerspectiveRenderParams) {
     const dx = dest.x - camX;
     const dy = dest.y - camY;
     const distSq = dx * dx + dy * dy;
-    if (distSq < VIEW_DIST_SQ) {
+    const destMaxSq = zLift > 14 ? 2800 * 2800 : VIEW_DIST_SQ;
+    if (distSq < destMaxSq) {
       const c = toCam(dest.x, dest.y, 0);
       if (c.fwd >= NEAR_PLANE) {
         items.push({
@@ -835,23 +875,156 @@ export function renderPerspectiveScene(params: PerspectiveRenderParams) {
           draw: () => {
             const scale = focal / c.fwd;
             const centerBase = projectCam(c);
-            const span = Math.max(24, 34 * scale);
-            const h = Math.max(28, 56 * scale);
+            const span = Math.max(18, 34 * scale);
+            const h = Math.max(22, 56 * scale);
             ctx.fillStyle = '#0F172A';
-            ctx.fillRect(centerBase.x - span, centerBase.y - h, Math.max(3, 6 * scale), h);
-            ctx.fillRect(centerBase.x + span - Math.max(3, 6 * scale), centerBase.y - h, Math.max(3, 6 * scale), h);
+            ctx.fillRect(centerBase.x - span, centerBase.y - h, Math.max(2.5, 6 * scale), h);
+            ctx.fillRect(centerBase.x + span - Math.max(2.5, 6 * scale), centerBase.y - h, Math.max(2.5, 6 * scale), h);
 
             ctx.fillStyle = '#E11D48';
             ctx.fillRect(centerBase.x - span - 2, centerBase.y - h, span * 2 + 4, Math.max(10, 16 * scale));
             ctx.fillStyle = '#FFFFFF';
-            ctx.font = `800 ${Math.max(9, Math.round(11 * scale))}px "Outfit", sans-serif`;
+            ctx.font = `800 ${Math.max(8, Math.round(11 * scale))}px "Outfit", sans-serif`;
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
             ctx.fillText('FINISH', centerBase.x, centerBase.y - h + Math.max(5, 8 * scale));
+
+            // Tall aerial sky beacon visible above city rooftops when bouncing sky-high
+            if (zLift > 14) {
+              const skyTop = projectCam({ fwd: c.fwd, right: c.right, up: 185 - camHeight });
+              const beamGrad = ctx.createLinearGradient(centerBase.x, centerBase.y, skyTop.x, skyTop.y);
+              beamGrad.addColorStop(0, 'rgba(225, 29, 72, 0.75)');
+              beamGrad.addColorStop(1, 'rgba(250, 204, 21, 0.92)');
+              ctx.strokeStyle = beamGrad;
+              ctx.lineWidth = Math.max(3, Math.min(14, 14 * scale));
+              ctx.beginPath();
+              ctx.moveTo(centerBase.x, centerBase.y - h);
+              ctx.lineTo(skyTop.x, skyTop.y);
+              ctx.stroke();
+
+              ctx.save();
+              ctx.fillStyle = '#E11D48';
+              ctx.strokeStyle = '#FACC15';
+              ctx.lineWidth = 2.5;
+              ctx.beginPath();
+              ctx.roundRect(skyTop.x - 36, skyTop.y - 14, 72, 24, 8);
+              ctx.fill();
+              ctx.stroke();
+              ctx.fillStyle = '#FFFFFF';
+              ctx.font = '900 11px "Outfit", sans-serif';
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.fillText('FINISH!', skyTop.x, skyTop.y - 1.5);
+              ctx.restore();
+            }
           },
         });
       }
     }
+  }
+
+  // Fake Finish Line arches (disguised as real FINISH until triggered)
+  for (const ff of fakeFinishes) {
+    const dx = ff.x - camX;
+    const dy = ff.y - camY;
+    const distSq = dx * dx + dy * dy;
+    if (distSq >= VIEW_DIST_SQ) continue;
+    const c = toCam(ff.x, ff.y, 0);
+    if (c.fwd < NEAR_PLANE) continue;
+    const isExposed = triggeredFakeFinishIds?.has(ff.id) ?? false;
+    items.push({
+      distSq,
+      draw: () => {
+        const scale = focal / c.fwd;
+        const centerBase = projectCam(c);
+        const span = Math.max(22, 34 * scale);
+        const h = Math.max(26, 54 * scale);
+        ctx.fillStyle = '#0F172A';
+        ctx.fillRect(centerBase.x - span, centerBase.y - h, Math.max(3, 6 * scale), h);
+        ctx.fillRect(centerBase.x + span - Math.max(3, 6 * scale), centerBase.y - h, Math.max(3, 6 * scale), h);
+
+        ctx.fillStyle = isExposed ? '#D97706' : '#E11D48';
+        ctx.fillRect(centerBase.x - span - 2, centerBase.y - h, span * 2 + 4, Math.max(10, 16 * scale));
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = `800 ${Math.max(9, Math.round(11 * scale))}px "Outfit", sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(isExposed ? 'FAKE!' : 'FINISH', centerBase.x, centerBase.y - h + Math.max(5, 8 * scale));
+      },
+    });
+  }
+
+  // Temporary 3s Road Block Barricades
+  for (const rb of roadBlocks) {
+    const dx = rb.x - camX;
+    const dy = rb.y - camY;
+    const distSq = dx * dx + dy * dy;
+    if (distSq >= VIEW_DIST_SQ) continue;
+    const fwd = dx * cosA + dy * sinA;
+    if (fwd < -20) continue;
+    items.push({
+      distSq,
+      draw: () => {
+        const px = -Math.sin(rb.angle);
+        const py = Math.cos(rb.angle);
+        const fx = Math.cos(rb.angle);
+        const fy = Math.sin(rb.angle);
+        const hw = rb.halfWidth;
+        const ht = 4.5;
+        const ax = rb.x - px * hw;
+        const ay = rb.y - py * hw;
+        const bx = rb.x + px * hw;
+        const by = rb.y + py * hw;
+
+        // Front & back orange barrier body + yellow top rail
+        drawWorldPoly(
+          [
+            { x: ax - fx * ht, y: ay - fy * ht, z: 0 },
+            { x: bx - fx * ht, y: by - fy * ht, z: 0 },
+            { x: bx - fx * ht, y: by - fy * ht, z: 16 },
+            { x: ax - fx * ht, y: ay - fy * ht, z: 16 },
+          ],
+          '#EA580C',
+          '#0F172A'
+        );
+        drawWorldPoly(
+          [
+            { x: bx + fx * ht, y: by + fy * ht, z: 0 },
+            { x: ax + fx * ht, y: ay + fy * ht, z: 0 },
+            { x: ax + fx * ht, y: ay + fy * ht, z: 16 },
+            { x: bx + fx * ht, y: by + fy * ht, z: 16 },
+          ],
+          '#C2410C',
+          '#0F172A'
+        );
+        drawWorldPoly(
+          [
+            { x: ax - fx * ht, y: ay - fy * ht, z: 16 },
+            { x: bx - fx * ht, y: by - fy * ht, z: 16 },
+            { x: bx + fx * ht, y: by + fy * ht, z: 16 },
+            { x: ax + fx * ht, y: ay + fy * ht, z: 16 },
+          ],
+          '#FACC15',
+          '#0F172A'
+        );
+
+        // Flashing red warning beacon bulbs
+        const blink = Math.sin(Date.now() * 0.016) > 0;
+        for (const frac of [-0.75, 0, 0.75]) {
+          const lx = rb.x + px * hw * frac;
+          const ly = rb.y + py * hw * frac;
+          const cl = toCam(lx, ly, 20);
+          if (cl.fwd >= NEAR_PLANE) {
+            const p = projectCam(cl);
+            const r = Math.max(2.5, Math.min(8, (focal / cl.fwd) * 3.2));
+            ctx.fillStyle = blink ? '#FF1E42' : '#FCA5A5';
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      },
+    });
   }
 
   // Floating diamond Hint Beacon markers above road hint pads
@@ -1243,22 +1416,23 @@ export function renderPerspectiveScene(params: PerspectiveRenderParams) {
     item.draw();
   }
 
-  // Restore world banking transform so cockpit/hood/UI overlays stay razor-sharp
+  // Restore world banking transform & clear blur filter so cockpit/hood/UI overlays stay razor-sharp
+  ctx.filter = 'none';
   ctx.restore();
 
   // Lightweight Random Race Event visual overlays (applied before local car/cockpit so player stays sharp)
   if (activeEventType === 'fog') {
     const skyFog = ctx.createLinearGradient(0, 0, 0, horizonY);
-    skyFog.addColorStop(0, 'rgba(203, 213, 225, 0.72)');
-    skyFog.addColorStop(1, 'rgba(226, 232, 240, 0.92)');
+    skyFog.addColorStop(0, 'rgba(203, 213, 225, 0.76)');
+    skyFog.addColorStop(1, 'rgba(226, 232, 240, 0.94)');
     ctx.fillStyle = skyFog;
     ctx.fillRect(0, 0, width, horizonY + 2);
 
     const roadFog = ctx.createLinearGradient(0, horizonY, 0, height);
-    roadFog.addColorStop(0, 'rgba(226, 232, 240, 0.92)');
-    roadFog.addColorStop(0.32, 'rgba(226, 232, 240, 0.74)');
-    roadFog.addColorStop(0.68, 'rgba(226, 232, 240, 0.24)');
-    roadFog.addColorStop(1, 'rgba(226, 232, 240, 0.04)');
+    roadFog.addColorStop(0, 'rgba(226, 232, 240, 0.94)');
+    roadFog.addColorStop(0.45, 'rgba(226, 232, 240, 0.76)');
+    roadFog.addColorStop(0.82, 'rgba(226, 232, 240, 0.36)');
+    roadFog.addColorStop(1, 'rgba(226, 232, 240, 0.14)');
     ctx.fillStyle = roadFog;
     ctx.fillRect(0, horizonY, width, height - horizonY);
   } else if (activeEventType === 'low_grip') {
@@ -1336,7 +1510,9 @@ export function renderPerspectiveScene(params: PerspectiveRenderParams) {
       drawCarBubble(ctx, width * 0.5, height * 0.84 - (isHonking ? 42 : 18), localBubble.text, localBubble.kind);
     }
   } else {
-    const carScreenY = height * 0.80;
+    const baseScreenY = height * 0.80;
+    const airOffsetPx = Math.min(54, zLift * 0.52);
+    const carScreenY = baseScreenY - airOffsetPx;
     const carWidth = Math.min(126, Math.max(76, (focal / camBack) * CAR_WORLD_WIDTH));
     drawRearPerspectiveCar(
       ctx,
@@ -1351,7 +1527,8 @@ export function renderPerspectiveScene(params: PerspectiveRenderParams) {
       false,
       carType,
       boostActive || activeEventType === 'speed_boost',
-      localBubble
+      localBubble,
+      airOffsetPx
     );
   }
 }
@@ -1673,21 +1850,34 @@ function drawRearPerspectiveCar(
   isOncoming = false,
   carType: CarType = 'sport',
   boostActive = false,
-  bubble: { kind: BubbleKind; text: string } | null = null
+  bubble: { kind: BubbleKind; text: string } | null = null,
+  airShadowOffset = 0
 ) {
   if (w < 8) return;
   const pal = CAR_COLORS.find((c) => c.id === colorId) ?? CAR_COLORS[0];
   const h = w * (carType === 'buggy' ? 0.64 : 0.58);
+
+  if (airShadowOffset > 2) {
+    ctx.save();
+    const shadowScale = Math.max(0.45, 1 - airShadowOffset * 0.008);
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
+    ctx.beginPath();
+    ctx.ellipse(x, y + 3 + airShadowOffset, w * 0.56 * shadowScale, h * 0.32 * shadowScale, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
 
   ctx.save();
   ctx.translate(x, y);
   ctx.rotate(steerDir * 0.08);
 
   // Ground shadow ellipse
-  ctx.fillStyle = 'rgba(15, 23, 42, 0.38)';
-  ctx.beginPath();
-  ctx.ellipse(0, 3, w * 0.6, h * 0.34, 0, 0, Math.PI * 2);
-  ctx.fill();
+  if (airShadowOffset <= 2) {
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.38)';
+    ctx.beginPath();
+    ctx.ellipse(0, 3, w * 0.6, h * 0.34, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
   // Tires (chunky wide tires on buggy, wide stance on muscle)
   const tireW = carType === 'buggy' ? w * 0.24 : w * 0.2;
@@ -2235,6 +2425,8 @@ export interface SkyViewParams {
   trafficCars?: TrafficCarRenderView[];
   triggeredHintIds?: Set<string>;
   collectedBoosterIds?: Set<string>;
+  fakeFinishes?: FakeFinishSpot[];
+  roadBlocks?: RoadBlockBarrier[];
 }
 
 /**
@@ -2254,6 +2446,8 @@ export function renderSkyView(params: SkyViewParams) {
     trafficCars = [],
     triggeredHintIds,
     collectedBoosterIds,
+    fakeFinishes = [],
+    roadBlocks = [],
   } = params;
   const pal = BIOME_SCENE_PALETTE[map.biome];
   const LOCAL_CULL = 340;
@@ -2395,6 +2589,29 @@ export function renderSkyView(params: SkyViewParams) {
       ctx.lineWidth = 3;
       ctx.stroke();
     }
+  }
+
+  // 4c. Nearby Fake Finish pads & Road Block barriers
+  for (const ff of fakeFinishes) {
+    if (Math.hypot(ff.x - car.x, ff.y - car.y) > LOCAL_CULL) continue;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(ff.x - ff.r * 0.7, ff.y - ff.r * 0.7, ff.r * 1.4, ff.r * 1.4);
+    ctx.fillStyle = '#E11D48';
+    ctx.fillRect(ff.x - ff.r * 0.45, ff.y - ff.r * 0.45, ff.r * 0.9, ff.r * 0.9);
+  }
+  for (const rb of roadBlocks) {
+    if (Math.hypot(rb.x - car.x, rb.y - car.y) > LOCAL_CULL) continue;
+    const px = -Math.sin(rb.angle);
+    const py = Math.cos(rb.angle);
+    ctx.strokeStyle = '#EA580C';
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.moveTo(rb.x - px * rb.halfWidth, rb.y - py * rb.halfWidth);
+    ctx.lineTo(rb.x + px * rb.halfWidth, rb.y + py * rb.halfWidth);
+    ctx.stroke();
+    ctx.strokeStyle = '#FACC15';
+    ctx.lineWidth = 4;
+    ctx.stroke();
   }
 
   // 5. Nearby Traffic & Remote Cars (same compact world footprint)

@@ -188,7 +188,59 @@ export interface GameMap {
   checkpoint: { x: number; y: number; r: number } | null;
 }
 
-export type RaceEventType = 'fog' | 'low_grip' | 'speed_boost' | 'reverse_controls';
+export type RaceEventType =
+  | 'fog'
+  | 'low_grip'
+  | 'speed_boost'
+  | 'reverse_controls'
+  | 'ghost_car'
+  | 'traffic_surge'
+  | 'fake_finish'
+  | 'road_block'
+  | 'swap_positions'
+  | 'bouncy_cars';
+
+export interface GhostCarInfo {
+  name: string;
+  colorId: string;
+  carType: CarType;
+  x: number;
+  y: number;
+  angle: number;
+}
+
+export interface SurgeTrafficCar {
+  id: string;
+  x: number;
+  y: number;
+  angle: number;
+  speed: number;
+  colorId: string;
+}
+
+export interface FakeFinishSpot {
+  id: string;
+  x: number;
+  y: number;
+  r: number;
+  angle: number;
+}
+
+export interface RoadBlockBarrier {
+  id: string;
+  x: number;
+  y: number;
+  angle: number;
+  halfWidth: number;
+}
+
+export interface SwapPositionsData {
+  aId: string;
+  aName: string;
+  bId: string;
+  bName: string;
+  targets: Record<string, { x: number; y: number; angle: number; speed: number }>;
+}
 
 export interface ActiveRaceEvent {
   id: string;
@@ -197,16 +249,22 @@ export interface ActiveRaceEvent {
   description: string;
   startedAt: number;
   endsAt: number;
+  ghostCar?: GhostCarInfo;
+  surgeCars?: SurgeTrafficCar[];
+  fakeFinishes?: FakeFinishSpot[];
+  roadBlocks?: RoadBlockBarrier[];
+  swapData?: SwapPositionsData;
 }
 
 export const ALLOWED_EMOTES = ['😂', '😎', '💀', '🔥'] as const;
 export type QuickEmote = (typeof ALLOWED_EMOTES)[number];
 
 export const ALLOWED_QUICK_MESSAGES = [
-  'Wait for me!',
-  'Too easy!',
-  'Catch me!',
-  'Lucky!',
+  'Bye bye! 👋',
+  'Skill issue!',
+  'Stay behind!',
+  'Close to finish line!',
+  'See the finish line!',
 ] as const;
 export type QuickMessage = (typeof ALLOWED_QUICK_MESSAGES)[number];
 
@@ -306,6 +364,7 @@ export type ServerMessage =
       type: 'race:positions';
       serverNow: number;
       players: Array<{ id: string; x: number; y: number; angle: number; speed: number; honkUntil: number }>;
+      ghostCar?: { x: number; y: number; angle: number } | null;
     }
   | { type: 'race:honk'; playerId: string; name: string; until: number }
   | {

@@ -4,12 +4,19 @@ import {
   ArrowLeftRight,
   ArrowRight,
   ArrowUp,
+  ArrowUpCircle,
+  Car,
   CloudFog,
+  Construction,
   Crosshair,
+  Flag,
+  Ghost,
   LogOut,
   Maximize2,
   MessageSquare,
   RotateCcw,
+  Send,
+  Shuffle,
   Volume2,
   VolumeX,
   Waves,
@@ -46,6 +53,7 @@ interface NavigatorScreenProps {
   clockOffsetMs: number;
   remotePositionsRef: React.MutableRefObject<Map<string, LivePosition>>;
   bubblesRef: React.MutableRefObject<Map<string, LiveBubble>>;
+  ghostPosRef?: React.MutableRefObject<{ x: number; y: number; angle: number } | null>;
   activeEvent: ActiveRaceEvent | null;
   toasts: RaceToast[];
   soundEnabled: boolean;
@@ -72,6 +80,7 @@ export function NavigatorScreen({
   clockOffsetMs,
   remotePositionsRef,
   bubblesRef,
+  ghostPosRef,
   activeEvent,
   toasts,
   soundEnabled,
@@ -97,9 +106,11 @@ export function NavigatorScreen({
   const [elapsedMs, setElapsedMs] = useState(0);
   const [driverKmh, setDriverKmh] = useState(0);
   const [driverDistPx, setDriverDistPx] = useState(0);
+  const [finishCountdownSecs, setFinishCountdownSecs] = useState<number | null>(null);
   const [sentBadge, setSentBadge] = useState<string | null>(null);
   const [rotateLandscape, setRotateLandscape] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
+  const [customChatText, setCustomChatText] = useState('');
   const [liveEventBanner, setLiveEventBanner] = useState<{
     type: RaceEventType;
     label: string;
@@ -107,6 +118,10 @@ export function NavigatorScreen({
   } | null>(null);
   const activeEventRef = useRef<ActiveRaceEvent | null>(activeEvent);
   activeEventRef.current = activeEvent;
+  const roundEndsAtRef = useRef(room.roundEndsAt);
+  roundEndsAtRef.current = room.roundEndsAt;
+  const teamFinishedRef = useRef(Boolean(myDriver?.finishedAt));
+  teamFinishedRef.current = Boolean(myDriver?.finishedAt);
 
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -219,6 +234,11 @@ export function NavigatorScreen({
         lastHudSync = now;
         const sNow = Date.now() + clockOffsetMs;
         setElapsedMs(Math.max(0, sNow - (room.raceStartedAt ?? sNow)));
+        if (!teamFinishedRef.current && roundEndsAtRef.current !== null) {
+          setFinishCountdownSecs(Math.max(0, Math.ceil((roundEndsAtRef.current - sNow) / 1000)));
+        } else {
+          setFinishCountdownSecs(null);
+        }
         const evtCand = activeEventRef.current;
         if (evtCand && sNow < evtCand.endsAt) {
           setLiveEventBanner({
@@ -353,6 +373,95 @@ export function NavigatorScreen({
             void palette;
           }
 
+          // Active race event overlays on Navigator map (Fake Finishes, Road Blocks, Surge Traffic, Ghost Car)
+          const sNowDraw = Date.now() + clockOffsetMs;
+          const evtLive = activeEventRef.current;
+          const curEvt = evtLive && sNowDraw < evtLive.endsAt ? evtLive : null;
+          if (curEvt?.type === 'fake_finish' && curEvt.fakeFinishes) {
+            for (const ff of curEvt.fakeFinishes) {
+              drawDestinationOverlay(ctx, ff.x, ff.y, ff.r * 1.2, pulsePhase, false);
+            }
+          }
+          if (curEvt?.type === 'road_block' && curEvt.roadBlocks) {
+            for (const rb of curEvt.roadBlocks) {
+              const px = -Math.sin(rb.angle);
+              const py = Math.cos(rb.angle);
+              ctx.save();
+              ctx.strokeStyle = '#EA580C';
+              ctx.lineWidth = 18;
+              ctx.beginPath();
+              ctx.moveTo(rb.x - px * rb.halfWidth, rb.y - py * rb.halfWidth);
+              ctx.lineTo(rb.x + px * rb.halfWidth, rb.y + py * rb.halfWidth);
+              ctx.stroke();
+              ctx.strokeStyle = '#FACC15';
+              ctx.lineWidth = 7;
+              ctx.stroke();
+              ctx.restore();
+            }
+          }
+          if (curEvt?.type === 'traffic_surge' && curEvt.surgeCars) {
+            const surgeElapsed = Math.max(0, (sNowDraw - curEvt.startedAt) / 1000);
+            for (const sc of curEvt.surgeCars) {
+              const sx = Math.max(20, Math.min(map.width - 20, sc.x + Math.cos(sc.angle) * sc.speed * surgeElapsed));
+              const sy = Math.max(20, Math.min(map.height - 20, sc.y + Math.sin(sc.angle) * sc.speed * surgeElapsed));
+              drawIllustratedMapCar(
+                ctx,
+                {
+                  id: sc.id,
+                  name: 'AI',
+                  colorId: sc.colorId,
+                  carType: 'sport',
+                  isHost: false,
+                  ready: true,
+                  connected: true,
+                  x: sx,
+                  y: sy,
+                  angle: sc.angle,
+                  speed: sc.speed,
+                  checkpointHit: false,
+                  finishedAt: null,
+                  finishTimeMs: null,
+                  rank: null,
+                  honkUntil: 0,
+                },
+                sx,
+                sy,
+                'AI'
+              );
+            }
+          }
+          if (curEvt?.type === 'ghost_car' && curEvt.ghostCar) {
+            const gp = ghostPosRef?.current ?? {
+              x: curEvt.ghostCar.x,
+              y: curEvt.ghostCar.y,
+              angle: curEvt.ghostCar.angle,
+            };
+            drawIllustratedMapCar(
+              ctx,
+              {
+                id: `ghost_${curEvt.id}`,
+                name: curEvt.ghostCar.name,
+                colorId: curEvt.ghostCar.colorId,
+                carType: curEvt.ghostCar.carType,
+                isHost: false,
+                ready: true,
+                connected: true,
+                x: gp.x,
+                y: gp.y,
+                angle: gp.angle,
+                speed: 114,
+                checkpointHit: false,
+                finishedAt: null,
+                finishTimeMs: null,
+                rank: null,
+                honkUntil: 0,
+              },
+              gp.x,
+              gp.y,
+              curEvt.ghostCar.name
+            );
+          }
+
           // Navigator Waypoint Ping ripple
           if (waypointPingRef.current) {
             if (now >= waypointPingRef.current.expiresAt) {
@@ -383,7 +492,7 @@ export function NavigatorScreen({
 
     rafId = requestAnimationFrame(renderFrame);
     return () => cancelAnimationFrame(rafId);
-  }, [bubblesRef, clampPan, clockOffsetMs, map, myDriver, myTeam, offscreenMap, remotePositionsRef, room.raceStartedAt]);
+  }, [bubblesRef, clampPan, clockOffsetMs, ghostPosRef, map, myDriver, myTeam, offscreenMap, remotePositionsRef, room.raceStartedAt]);
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -485,6 +594,7 @@ export function NavigatorScreen({
             </p>
             <p className="text-[11px] text-slate-400 font-mono tabular-nums">
               {driverKmh} km/h · {formatDist(driverDistPx)} to Finish · {(elapsedMs / 1000).toFixed(1)}s · Done {finishedDriversCount}/{totalDriversCount}
+              {finishCountdownSecs !== null ? ` · Ends ${finishCountdownSecs}s` : ''}
             </p>
           </div>
         </div>
@@ -564,6 +674,18 @@ export function NavigatorScreen({
                   <Waves className="w-3.5 h-3.5" />
                 ) : liveEventBanner.type === 'speed_boost' ? (
                   <Zap className="w-3.5 h-3.5" />
+                ) : liveEventBanner.type === 'ghost_car' ? (
+                  <Ghost className="w-3.5 h-3.5" />
+                ) : liveEventBanner.type === 'traffic_surge' ? (
+                  <Car className="w-3.5 h-3.5" />
+                ) : liveEventBanner.type === 'fake_finish' ? (
+                  <Flag className="w-3.5 h-3.5" />
+                ) : liveEventBanner.type === 'road_block' ? (
+                  <Construction className="w-3.5 h-3.5" />
+                ) : liveEventBanner.type === 'swap_positions' ? (
+                  <Shuffle className="w-3.5 h-3.5" />
+                ) : liveEventBanner.type === 'bouncy_cars' ? (
+                  <ArrowUpCircle className="w-3.5 h-3.5" />
                 ) : (
                   <ArrowLeftRight className="w-3.5 h-3.5" />
                 )}
@@ -583,13 +705,13 @@ export function NavigatorScreen({
             )}
           </div>
 
-          {/* Navigator Emote + Quick Chat Controls */}
+          {/* Navigator Emote + Quick & Custom Chat Controls */}
           <div
             onPointerDown={(e) => e.stopPropagation()}
             className="absolute bottom-3 left-3 z-10 flex flex-col items-start gap-1.5"
           >
             {chatOpen && (
-              <div className="bg-slate-950/95 border border-slate-700 rounded-xl p-1.5 shadow-xl flex flex-col gap-1 min-w-[140px]">
+              <div className="bg-slate-950/95 border border-slate-700 rounded-xl p-1.5 shadow-xl flex flex-col gap-1 min-w-[196px]">
                 {ALLOWED_QUICK_MESSAGES.map((msg) => (
                   <button
                     key={msg}
@@ -604,6 +726,37 @@ export function NavigatorScreen({
                     {msg}
                   </button>
                 ))}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const cleaned = customChatText.trim().slice(0, 36);
+                    if (!cleaned) return;
+                    soundEngine.playBubble();
+                    onSendQuickChat(cleaned);
+                    setCustomChatText('');
+                    setChatOpen(false);
+                  }}
+                  className="flex items-center gap-1 pt-1 mt-0.5 border-t border-slate-800"
+                >
+                  <input
+                    type="text"
+                    maxLength={36}
+                    value={customChatText}
+                    onChange={(e) => setCustomChatText(e.target.value)}
+                    onKeyDown={(e) => e.stopPropagation()}
+                    onKeyUp={(e) => e.stopPropagation()}
+                    placeholder="Type message..."
+                    className="w-full min-w-0 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!customChatText.trim()}
+                    aria-label="Send message"
+                    className="w-8 h-8 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-40 text-slate-950 flex items-center justify-center shrink-0 cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                  </button>
+                </form>
               </div>
             )}
             <div className="flex items-center gap-1 bg-slate-950/90 border border-slate-700 rounded-xl p-1 shadow-lg">

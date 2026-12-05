@@ -1,18 +1,27 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowLeftRight,
   ArrowRight,
   ArrowUp,
+  ArrowUpCircle,
   Camera,
+  Car,
   CloudFog,
   Compass,
+  Construction,
+  Flag,
   Flame,
+  Ghost,
   LogOut,
   Megaphone,
   MessageSquare,
   OctagonAlert,
   RotateCcw,
+  Send,
+  Shuffle,
+  Timer,
   Volume2,
   VolumeX,
   Waves,
@@ -20,7 +29,12 @@ import {
   Zap,
 } from 'lucide-react';
 import { soundEngine } from '../audio/soundEngine.ts';
-import { buildSceneGeometry, renderPerspectiveScene, renderSkyView } from '../game/perspectiveRenderer.ts';
+import {
+  buildSceneGeometry,
+  renderPerspectiveScene,
+  renderSkyView,
+  type RemoteCarView,
+} from '../game/perspectiveRenderer.ts';
 import type { LiveBubble, LivePosition, NavCalloutBanner, RaceToast } from '../hooks/useGameSocket.ts';
 import { MAX_ROAD_SPEED, stepCarPhysics } from '../shared/physics.ts';
 import { createCityTrafficSystem, stepCityTrafficSystem } from '../shared/trafficAI.ts';
@@ -44,6 +58,7 @@ interface RacingScreenProps {
   clockOffsetMs: number;
   remotePositionsRef: React.MutableRefObject<Map<string, LivePosition>>;
   bubblesRef: React.MutableRefObject<Map<string, LiveBubble>>;
+  ghostPosRef?: React.MutableRefObject<{ x: number; y: number; angle: number } | null>;
   activeEvent: ActiveRaceEvent | null;
   toasts: RaceToast[];
   navCallout?: NavCalloutBanner | null;
@@ -67,6 +82,7 @@ export function RacingScreen({
   clockOffsetMs,
   remotePositionsRef,
   bubblesRef,
+  ghostPosRef,
   activeEvent,
   toasts,
   navCallout,
@@ -142,10 +158,20 @@ export function RacingScreen({
     secsLeft: number;
   } | null>(null);
   const [chatOpen, setChatOpen] = useState(false);
+  const [customChatText, setCustomChatText] = useState('');
+  const [trapBannerText, setTrapBannerText] = useState<string | null>(null);
+  const [spinSecondsLeft, setSpinSecondsLeft] = useState<number | null>(null);
+  const [finishCountdownSecs, setFinishCountdownSecs] = useState<number | null>(null);
   const [bottleCount, setBottleCount] = useState(0);
   const [totalCollectedBottles, setTotalCollectedBottles] = useState(0);
   const [boostSecondsLeft, setBoostSecondsLeft] = useState<number | null>(null);
   const triggeredHintsRef = useRef<Set<string>>(new Set());
+  const triggeredFakeFinishesRef = useRef<Set<string>>(new Set());
+  const appliedSwapIdsRef = useRef<Set<string>>(new Set());
+  const bounceStateRef = useRef({ z: 0, vz: 0, cooldown: 0, spinLeft: 0 });
+  const roundEndsAtRef = useRef(room.roundEndsAt);
+  roundEndsAtRef.current = room.roundEndsAt;
+  const lastCountdownBeepRef = useRef<number | null>(null);
   const activeHintRef = useRef<{ targetAngle: number; expiresAt: number } | null>(null);
   const bottleCountRef = useRef(0);
   const totalCollectedBottlesRef = useRef(0);
@@ -233,9 +259,12 @@ export function RacingScreen({
 
   const handleQuickMessage = useCallback(
     (msg: string) => {
+      const cleaned = msg.trim().slice(0, 36);
+      if (!cleaned) return;
       soundEngine.unlock();
       soundEngine.playBubble();
-      onSendQuickChat(msg);
+      onSendQuickChat(cleaned);
+      setCustomChatText('');
       setChatOpen(false);
     },
     [onSendQuickChat]
@@ -243,6 +272,8 @@ export function RacingScreen({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const targetTag = (e.target as HTMLElement | null)?.tagName;
+      if (targetTag === 'INPUT' || targetTag === 'TEXTAREA') return;
       if (e.repeat) return;
       switch (e.code) {
         case 'ArrowLeft':
@@ -342,8 +373,17 @@ export function RacingScreen({
     let lastHudUpdate = 0;
 
     const smoothedRemote = new Map<string, { x: number; y: number; angle: number }>();
+    let smoothedGhost: { x: number; y: number; angle: number } | null = null;
+    let prevCollided = false;
     const trafficSystem = createCityTrafficSystem(map, 9);
     let currentBankAngle = 0;
+
+    const showTrapNotice = (text: string) => {
+      setTrapBannerText(text);
+      setTimeout(() => {
+        setTrapBannerText((cur) => (cur === text ? null : cur));
+      }, 3400);
+    };
 
     const tick = (now: number) => {
       const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
@@ -356,6 +396,31 @@ export function RacingScreen({
         brake: keyInputRef.current.brake || btnInputRef.current.brake,
       };
 
+      const wallNow = Date.now();
+      const sNow = wallNow + clockOffsetMs;
+      const evtCandidate = activeEventRef.current;
+      const curEvt = evtCandidate && sNow < evtCandidate.endsAt ? evtCandidate : null;
+
+      // Apply authoritative Position Swap immediately when triggered
+      if (curEvt?.type === 'swap_positions' && curEvt.swapData && !appliedSwapIdsRef.current.has(curEvt.id)) {
+        appliedSwapIdsRef.current.add(curEvt.id);
+        smoothedRemote.delete(curEvt.swapData.aId);
+        smoothedRemote.delete(curEvt.swapData.bId);
+        const myTarget = curEvt.swapData.targets[playerId];
+        if (myTarget) {
+          carStateRef.current = {
+            x: myTarget.x,
+            y: myTarget.y,
+            angle: myTarget.angle,
+            moveAngle: myTarget.angle,
+            speed: myTarget.speed,
+          };
+          bounceStateRef.current = { z: 0, vz: 0, cooldown: 0, spinLeft: 0 };
+        }
+        soundEngine.playSwap();
+        showTrapNotice(`SWAPPED! ${curEvt.swapData.aName} ↔ ${curEvt.swapData.bName}`);
+      }
+
       const remoteCarPositions: Array<{ x: number; y: number }> = [];
       for (const p of playersRef.current) {
         if (p.id === playerId) continue;
@@ -364,15 +429,34 @@ export function RacingScreen({
         if (rp) remoteCarPositions.push({ x: rp.x, y: rp.y });
       }
 
-      const trafficCars = stepCityTrafficSystem(
+      const baseTraffic = stepCityTrafficSystem(
         trafficSystem,
         dt,
         carStateRef.current,
         remoteCarPositions
       );
 
+      // Add Traffic Surge AI cars for the active 6s surge window
+      const allTrafficCars = [...baseTraffic];
+      if (curEvt?.type === 'traffic_surge' && curEvt.surgeCars) {
+        const surgeElapsed = Math.max(0, (sNow - curEvt.startedAt) / 1000);
+        for (const sc of curEvt.surgeCars) {
+          const sx = Math.max(20, Math.min(map.width - 20, sc.x + Math.cos(sc.angle) * sc.speed * surgeElapsed));
+          const sy = Math.max(20, Math.min(map.height - 20, sc.y + Math.sin(sc.angle) * sc.speed * surgeElapsed));
+          allTrafficCars.push({
+            id: sc.id,
+            x: sx,
+            y: sy,
+            angle: sc.angle,
+            colorId: sc.colorId,
+            isBraking: false,
+          });
+        }
+      }
+
+      // Notice: Ghost car is deliberately NOT pushed into otherCars (no boundary / pass-through)
       const otherCars: Array<{ x: number; y: number }> = [...remoteCarPositions];
-      for (const tc of trafficCars) {
+      for (const tc of allTrafficCars) {
         otherCars.push({ x: tc.x, y: tc.y });
       }
 
@@ -392,12 +476,35 @@ export function RacingScreen({
         }
       }
 
-      const wallNow = Date.now();
-      const sNow = wallNow + clockOffsetMs;
-      const evtCandidate = activeEventRef.current;
-      const curEvt = evtCandidate && sNow < evtCandidate.endsAt ? evtCandidate : null;
+      // Bouncy Cars vertical physics: high jump to spot Finish from air, then 2s circular spin on landing
+      const bs = bounceStateRef.current;
+      bs.cooldown = Math.max(0, bs.cooldown - dt);
+      if (bs.spinLeft > 0) {
+        bs.spinLeft = Math.max(0, bs.spinLeft - dt);
+      }
+      if (bs.z > 0 || bs.vz > 0) {
+        bs.vz -= 215 * dt;
+        bs.z += bs.vz * dt;
+        if (bs.z <= 0) {
+          bs.z = 0;
+          bs.vz = 0;
+          bs.spinLeft = 2.0;
+          bs.cooldown = 2.6;
+          soundEngine.playCollision(0.75);
+        }
+      } else if (curEvt?.type === 'bouncy_cars' && bs.cooldown <= 0 && bs.spinLeft <= 0 && !hasFinishedRef.current) {
+        const isTurning = activeInput.left || activeInput.right;
+        if ((isTurning && Math.abs(carStateRef.current.speed) > 48) || prevCollided) {
+          bs.vz = 215;
+          bs.z = 2;
+          soundEngine.playBounce();
+        }
+      }
 
+      const activeRoadBlocks = curEvt?.type === 'road_block' ? curEvt.roadBlocks ?? [] : [];
+      const activeFakeFinishes = curEvt?.type === 'fake_finish' ? curEvt.fakeFinishes ?? [] : [];
       const boostActive = now < boostUntilRef.current;
+
       const stepped = stepCarPhysics(
         carStateRef.current,
         activeInput,
@@ -409,8 +516,13 @@ export function RacingScreen({
           speedBoost: curEvt?.type === 'speed_boost',
           lowGrip: curEvt?.type === 'low_grip',
           reverseControls: curEvt?.type === 'reverse_controls',
+          noBoundary: curEvt?.type === 'fog' || curEvt?.type === 'low_grip',
+          spinOut: bs.spinLeft > 0,
+          airborne: bs.z > 2,
+          roadBlocks: activeRoadBlocks,
         }
       );
+      prevCollided = stepped.collided;
       carStateRef.current = {
         x: stepped.x,
         y: stepped.y,
@@ -436,6 +548,19 @@ export function RacingScreen({
         }
       }
 
+      // Check Fake Finish Line traps
+      if (activeFakeFinishes.length > 0) {
+        for (const ff of activeFakeFinishes) {
+          if (triggeredFakeFinishesRef.current.has(ff.id)) continue;
+          if (Math.hypot(stepped.x - ff.x, stepped.y - ff.y) <= ff.r + 14) {
+            triggeredFakeFinishesRef.current.add(ff.id);
+            soundEngine.playWrongWay();
+            showTrapNotice('FAKE FINISH! The real finish line is further ahead!');
+            break;
+          }
+        }
+      }
+
       if (map.hints && map.hints.length > 0) {
         for (const h of map.hints) {
           if (triggeredHintsRef.current.has(h.id)) continue;
@@ -453,6 +578,7 @@ export function RacingScreen({
         const dDest = Math.hypot(stepped.x - map.destination.x, stepped.y - map.destination.y);
         if (dDest <= map.destination.r + 12) {
           finishSentRef.current = true;
+          setFinishCountdownSecs(null);
           soundEngine.playVictory();
           onSendFinish();
         }
@@ -480,6 +606,19 @@ export function RacingScreen({
         setBoostSecondsLeft(
           now < boostUntilRef.current ? Math.max(0.1, (boostUntilRef.current - now) / 1000) : null
         );
+        setSpinSecondsLeft(bs.spinLeft > 0 ? Math.max(0.1, bs.spinLeft) : null);
+
+        // >500m Finish Countdown — active until player reaches finish line
+        if (!hasFinishedRef.current && roundEndsAtRef.current !== null) {
+          const remSecs = Math.max(0, Math.ceil((roundEndsAtRef.current - sNow) / 1000));
+          setFinishCountdownSecs(remSecs);
+          if (remSecs > 0 && remSecs <= 5 && lastCountdownBeepRef.current !== remSecs) {
+            lastCountdownBeepRef.current = remSecs;
+            soundEngine.playCountdown(remSecs);
+          }
+        } else {
+          setFinishCountdownSecs(null);
+        }
 
         if (curEvt) {
           setLiveEventBanner({
@@ -558,7 +697,7 @@ export function RacingScreen({
         return null;
       };
 
-      const remoteCars = [];
+      const remoteCars: RemoteCarView[] = [];
       for (const p of playersRef.current) {
         if (p.id === playerId) continue;
         if (p.role === 'navigator') continue;
@@ -592,6 +731,39 @@ export function RacingScreen({
         });
       }
 
+      // Ghost Car visual car (distinct color + subtle typo friend name, zero collision boundary)
+      if (curEvt?.type === 'ghost_car' && curEvt.ghostCar) {
+        const gp = ghostPosRef?.current ?? {
+          x: curEvt.ghostCar.x,
+          y: curEvt.ghostCar.y,
+          angle: curEvt.ghostCar.angle,
+        };
+        if (!smoothedGhost) {
+          smoothedGhost = { x: gp.x, y: gp.y, angle: gp.angle };
+        } else {
+          const lerp = Math.min(1, dt * 12);
+          smoothedGhost.x += (gp.x - smoothedGhost.x) * lerp;
+          smoothedGhost.y += (gp.y - smoothedGhost.y) * lerp;
+          let gDiff = gp.angle - smoothedGhost.angle;
+          while (gDiff > Math.PI) gDiff -= Math.PI * 2;
+          while (gDiff < -Math.PI) gDiff += Math.PI * 2;
+          smoothedGhost.angle += gDiff * lerp;
+        }
+        remoteCars.push({
+          id: `ghost_${curEvt.id}`,
+          name: curEvt.ghostCar.name,
+          colorId: curEvt.ghostCar.colorId,
+          carType: curEvt.ghostCar.carType,
+          x: smoothedGhost.x,
+          y: smoothedGhost.y,
+          angle: smoothedGhost.angle,
+          honkUntil: 0,
+          bubble: null,
+        });
+      } else {
+        smoothedGhost = null;
+      }
+
       const localPlayerObj = playersRef.current.find((p) => p.id === playerId);
       const localBubble = resolveBubble(playerId, localPlayerObj?.team);
 
@@ -611,7 +783,7 @@ export function RacingScreen({
         if (ctx) {
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
           const rawSteer = (activeInput.right ? 1 : 0) - (activeInput.left ? 1 : 0);
-          const steerDir = curEvt?.type === 'reverse_controls' ? -rawSteer : rawSteer;
+          const steerDir = bs.spinLeft > 0 ? 1 : curEvt?.type === 'reverse_controls' ? -rawSteer : rawSteer;
           const targetBank = Math.max(-0.018, Math.min(0.018, steerDir * 0.016));
           currentBankAngle += (targetBank - currentBankAngle) * (1 - Math.exp(-8 * dt));
           renderPerspectiveScene({
@@ -621,6 +793,7 @@ export function RacingScreen({
             map,
             geom: sceneGeom,
             car: stepped,
+            carZ: bs.z,
             carColorId: meInit?.colorId ?? 'crimson',
             carType: meInit?.carType ?? 'sport',
             carName: meInit?.name ?? 'You',
@@ -630,13 +803,16 @@ export function RacingScreen({
             isHonking: localHonkUntilRef.current > wallNow,
             cameraMode: cameraModeRef.current,
             remoteCars,
-            trafficCars,
+            trafficCars: allTrafficCars,
             checkpointCollected: checkpointSentRef.current,
             triggeredHintIds: triggeredHintsRef.current,
             collectedBoosterIds: collectedBoostersRef.current,
             boostActive,
             localBubble,
             activeEventType: curEvt?.type ?? null,
+            fakeFinishes: activeFakeFinishes,
+            triggeredFakeFinishIds: triggeredFakeFinishesRef.current,
+            roadBlocks: activeRoadBlocks,
           });
         }
       }
@@ -663,9 +839,11 @@ export function RacingScreen({
             car: stepped,
             carColorId: meInit?.colorId ?? 'crimson',
             remoteCars,
-            trafficCars,
+            trafficCars: allTrafficCars,
             triggeredHintIds: triggeredHintsRef.current,
             collectedBoosterIds: collectedBoostersRef.current,
+            fakeFinishes: activeFakeFinishes,
+            roadBlocks: activeRoadBlocks,
           });
         }
       }
@@ -678,6 +856,7 @@ export function RacingScreen({
   }, [
     bubblesRef,
     clockOffsetMs,
+    ghostPosRef,
     map,
     meInit?.carType,
     meInit?.colorId,
@@ -780,6 +959,11 @@ export function RacingScreen({
     >
       <canvas ref={canvasRef} className="block w-full h-full" />
 
+      {/* Extra full-road blurry fog veil when Dense Fog is active */}
+      {liveEventBanner?.type === 'fog' && !hasFinished && (
+        <div className="absolute inset-0 pointer-events-none backdrop-blur-[2px] bg-slate-200/15" />
+      )}
+
       {/* Subtle tap-steer feedback indicators */}
       {activeTapSide === 'left' && (
         <div className="absolute inset-y-0 left-0 w-16 bg-gradient-to-r from-sky-400/25 to-transparent pointer-events-none" />
@@ -842,6 +1026,21 @@ export function RacingScreen({
                 {(elapsedMs / 1000).toFixed(1)}s
               </p>
             </div>
+            {finishCountdownSecs !== null && !hasFinished && (
+              <div className="pl-2.5 border-l border-slate-700">
+                <p className="text-[10px] text-slate-400 font-semibold leading-none flex items-center gap-1">
+                  <Timer className="w-3 h-3 text-amber-400" />
+                  <span>Countdown</span>
+                </p>
+                <p
+                  className={`font-mono text-xs sm:text-sm font-extrabold tabular-nums leading-tight ${
+                    finishCountdownSecs <= 10 ? 'text-rose-400 animate-pulse' : 'text-amber-300'
+                  }`}
+                >
+                  {finishCountdownSecs}s
+                </p>
+              </div>
+            )}
             {map.checkpoint && (
               <div className="pl-2.5 border-l border-slate-700">
                 <p className="text-[10px] text-slate-400 font-semibold leading-none">CP</p>
@@ -929,8 +1128,8 @@ export function RacingScreen({
         </div>
       </header>
 
-      {/* Top-center callouts: Random Race Event, 10s Bottle Boost, Navigator Callout & Road Hint */}
-      {(liveEventBanner || boostSecondsLeft !== null || hintBanner || navCallout) && !hasFinished && (
+      {/* Top-center callouts: Random Race Event, Trap/Spin Alert, 10s Bottle Boost, Navigator Callout & Road Hint */}
+      {(liveEventBanner || trapBannerText || spinSecondsLeft !== null || boostSecondsLeft !== null || hintBanner || navCallout) && !hasFinished && (
         <div className="absolute top-3 left-1/2 -translate-x-1/2 flex flex-col items-center gap-2 pointer-events-none z-10">
           {liveEventBanner && (
             <div
@@ -941,6 +1140,16 @@ export function RacingScreen({
                   ? 'bg-cyan-950/95 border-cyan-400 text-cyan-50'
                   : liveEventBanner.type === 'speed_boost'
                   ? 'bg-sky-950/95 border-sky-400 text-sky-50'
+                  : liveEventBanner.type === 'ghost_car'
+                  ? 'bg-purple-950/95 border-purple-400 text-purple-50'
+                  : liveEventBanner.type === 'traffic_surge' || liveEventBanner.type === 'road_block'
+                  ? 'bg-orange-950/95 border-orange-400 text-orange-50'
+                  : liveEventBanner.type === 'fake_finish'
+                  ? 'bg-rose-950/95 border-rose-400 text-rose-50'
+                  : liveEventBanner.type === 'swap_positions'
+                  ? 'bg-fuchsia-950/95 border-fuchsia-400 text-fuchsia-50'
+                  : liveEventBanner.type === 'bouncy_cars'
+                  ? 'bg-lime-950/95 border-lime-400 text-lime-50'
                   : 'bg-amber-950/95 border-amber-400 text-amber-50'
               }`}
             >
@@ -952,6 +1161,16 @@ export function RacingScreen({
                     ? 'bg-cyan-400 text-slate-950'
                     : liveEventBanner.type === 'speed_boost'
                     ? 'bg-sky-400 text-slate-950'
+                    : liveEventBanner.type === 'ghost_car'
+                    ? 'bg-purple-400 text-slate-950'
+                    : liveEventBanner.type === 'traffic_surge' || liveEventBanner.type === 'road_block'
+                    ? 'bg-orange-400 text-slate-950'
+                    : liveEventBanner.type === 'fake_finish'
+                    ? 'bg-rose-400 text-slate-950'
+                    : liveEventBanner.type === 'swap_positions'
+                    ? 'bg-fuchsia-400 text-slate-950'
+                    : liveEventBanner.type === 'bouncy_cars'
+                    ? 'bg-lime-400 text-slate-950'
                     : 'bg-amber-400 text-slate-950'
                 }`}
               >
@@ -961,6 +1180,18 @@ export function RacingScreen({
                   <Waves className="w-4 h-4" />
                 ) : liveEventBanner.type === 'speed_boost' ? (
                   <Zap className="w-4 h-4 fill-slate-950" />
+                ) : liveEventBanner.type === 'ghost_car' ? (
+                  <Ghost className="w-4 h-4" />
+                ) : liveEventBanner.type === 'traffic_surge' ? (
+                  <Car className="w-4 h-4" />
+                ) : liveEventBanner.type === 'fake_finish' ? (
+                  <Flag className="w-4 h-4" />
+                ) : liveEventBanner.type === 'road_block' ? (
+                  <Construction className="w-4 h-4" />
+                ) : liveEventBanner.type === 'swap_positions' ? (
+                  <Shuffle className="w-4 h-4" />
+                ) : liveEventBanner.type === 'bouncy_cars' ? (
+                  <ArrowUpCircle className="w-4 h-4" />
                 ) : (
                   <ArrowLeftRight className="w-4 h-4" />
                 )}
@@ -975,6 +1206,22 @@ export function RacingScreen({
               </div>
               <span className="font-mono text-xs font-extrabold tabular-nums px-1.5 py-0.5 rounded bg-black/35">
                 {liveEventBanner.secsLeft.toFixed(1)}s
+              </span>
+            </div>
+          )}
+
+          {trapBannerText && (
+            <div className="bg-rose-950/95 border-2 border-rose-400 text-white px-4 py-1.5 rounded-xl shadow-xl flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
+              <span className="text-xs font-extrabold tracking-wide">{trapBannerText}</span>
+            </div>
+          )}
+
+          {spinSecondsLeft !== null && (
+            <div className="bg-amber-950/95 border-2 border-amber-400 text-amber-100 px-3.5 py-1 rounded-lg shadow-lg flex items-center gap-2">
+              <RotateCcw className="w-4 h-4 text-amber-300 animate-spin" />
+              <span className="font-mono text-xs font-extrabold uppercase">
+                Spinout · {spinSecondsLeft.toFixed(1)}s
               </span>
             </div>
           )}
@@ -1058,7 +1305,7 @@ export function RacingScreen({
         </div>
       )}
 
-      {/* Compact Live Emote Strip + Quick Messages Drawer (left edge, below speedometer) */}
+      {/* Compact Live Emote Strip + Quick Messages & Custom Type Box (left edge, below speedometer) */}
       <div
         onPointerDown={(e) => e.stopPropagation()}
         onPointerMove={(e) => e.stopPropagation()}
@@ -1084,7 +1331,7 @@ export function RacingScreen({
               setChatOpen((prev) => !prev);
             }}
             aria-expanded={chatOpen}
-            aria-label="Toggle quick messages"
+            aria-label="Toggle quick messages and chat"
             className={`h-8 sm:h-9 px-2.5 rounded-lg font-bold text-xs inline-flex items-center gap-1 cursor-pointer transition ${
               chatOpen
                 ? 'bg-amber-400 text-slate-950'
@@ -1097,7 +1344,7 @@ export function RacingScreen({
         </div>
 
         {chatOpen && (
-          <div className="bg-slate-900/95 border border-slate-700 rounded-xl p-1.5 shadow-xl flex flex-col gap-1 min-w-[144px]">
+          <div className="bg-slate-900/95 border border-slate-700 rounded-xl p-1.5 shadow-xl flex flex-col gap-1 min-w-[200px]">
             {ALLOWED_QUICK_MESSAGES.map((msg) => (
               <button
                 key={msg}
@@ -1108,6 +1355,32 @@ export function RacingScreen({
                 {msg}
               </button>
             ))}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleQuickMessage(customChatText);
+              }}
+              className="flex items-center gap-1 pt-1 mt-0.5 border-t border-slate-800"
+            >
+              <input
+                type="text"
+                maxLength={36}
+                value={customChatText}
+                onChange={(e) => setCustomChatText(e.target.value)}
+                onKeyDown={(e) => e.stopPropagation()}
+                onKeyUp={(e) => e.stopPropagation()}
+                placeholder="Type message..."
+                className="w-full min-w-0 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-sky-400"
+              />
+              <button
+                type="submit"
+                disabled={!customChatText.trim()}
+                aria-label="Send message"
+                className="w-8 h-8 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-40 text-slate-950 flex items-center justify-center shrink-0 cursor-pointer"
+              >
+                <Send className="w-3.5 h-3.5" />
+              </button>
+            </form>
           </div>
         )}
       </div>

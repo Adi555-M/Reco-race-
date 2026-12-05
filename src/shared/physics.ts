@@ -174,6 +174,10 @@ export interface CarEventModifiers {
   speedBoost?: boolean;
   lowGrip?: boolean;
   reverseControls?: boolean;
+  noBoundary?: boolean;
+  spinOut?: boolean;
+  airborne?: boolean;
+  roadBlocks?: Array<{ x: number; y: number; angle: number; halfWidth: number }>;
 }
 
 export interface StepResult {
@@ -199,6 +203,10 @@ export function stepCarPhysics(
   let moveAngle = state.moveAngle ?? angle;
 
   const surface = findClosestRoadSurface(x, y, map);
+  const offRoadPenalty =
+    eventModifiers.noBoundary && !eventModifiers.airborne && surface.dist > surface.allowedRadius + 10
+      ? 0.86
+      : 1;
   const boostMult =
     boostActive && eventModifiers.speedBoost
       ? 1.65
@@ -207,14 +215,21 @@ export function stepCarPhysics(
       : eventModifiers.speedBoost
       ? 1.28
       : 1;
-  const maxSpeed = (surface.isShortcut ? MAX_SHORTCUT_SPEED : MAX_ROAD_SPEED) * boostMult;
+  const maxSpeed = (surface.isShortcut ? MAX_SHORTCUT_SPEED : MAX_ROAD_SPEED) * boostMult * offRoadPenalty;
 
   const gripFactor = eventModifiers.lowGrip ? 0.65 : 1;
   const accelRate = boostActive && eventModifiers.speedBoost ? 400 : boostActive ? 360 : eventModifiers.speedBoost ? 300 : 210;
   const brakeRate = 285 * gripFactor;
   const dragRate = 120 * (eventModifiers.lowGrip ? 0.55 : 1);
 
-  if (input.accelerate) {
+  if (eventModifiers.spinOut) {
+    // Landing spin penalty: car skids and loses forward control for 2 seconds
+    if (speed > 0) {
+      speed = Math.max(0, speed - 180 * dt);
+    } else if (speed < 0) {
+      speed = Math.min(0, speed + 180 * dt);
+    }
+  } else if (input.accelerate) {
     if (speed < maxSpeed) {
       speed = Math.min(maxSpeed, speed + accelRate * dt);
     } else if (speed > maxSpeed) {
@@ -242,20 +257,24 @@ export function stepCarPhysics(
     speed = MAX_REVERSE_SPEED;
   }
 
-  const rawSteer = (input.right ? 1 : 0) - (input.left ? 1 : 0);
-  const steerDir = eventModifiers.reverseControls ? -rawSteer : rawSteer;
-  if (steerDir !== 0) {
-    const speedFactor = Math.min(1, Math.max(0.4, Math.abs(speed) / 88));
-    const reverseFlip = speed < -8 ? -1 : 1;
-    const turnRate = eventModifiers.lowGrip ? 3.25 : 2.85;
-    angle += steerDir * turnRate * speedFactor * reverseFlip * dt;
+  if (eventModifiers.spinOut) {
+    angle += Math.PI * 3.1 * dt;
+  } else {
+    const rawSteer = (input.right ? 1 : 0) - (input.left ? 1 : 0);
+    const steerDir = eventModifiers.reverseControls ? -rawSteer : rawSteer;
+    if (steerDir !== 0) {
+      const speedFactor = Math.min(1, Math.max(0.4, Math.abs(speed) / 88));
+      const reverseFlip = speed < -8 ? -1 : 1;
+      const turnRate = (eventModifiers.lowGrip ? 3.25 : 2.85) * (eventModifiers.airborne ? 0.45 : 1);
+      angle += steerDir * turnRate * speedFactor * reverseFlip * dt;
+    }
   }
 
-  if (eventModifiers.lowGrip) {
+  if (eventModifiers.lowGrip || eventModifiers.spinOut) {
     let diff = angle - moveAngle;
     while (diff > Math.PI) diff -= Math.PI * 2;
     while (diff < -Math.PI) diff += Math.PI * 2;
-    moveAngle += diff * Math.min(1, 3.8 * dt);
+    moveAngle += diff * Math.min(1, (eventModifiers.spinOut ? 2.2 : 3.8) * dt);
   } else {
     let diff = angle - moveAngle;
     while (diff > Math.PI) diff -= Math.PI * 2;
@@ -273,24 +292,26 @@ export function stepCarPhysics(
   let collided = false;
   let impactSpeed = 0;
 
-  // Enforce solid road borders so players must follow roads, bridges, and shortcuts
-  const afterMove = findClosestRoadSurface(x, y, map);
-  const margin = afterMove.dist - afterMove.allowedRadius;
-  if (margin > 0) {
-    const nx = (x - afterMove.cx) / (afterMove.dist || 1);
-    const ny = (y - afterMove.cy) / (afterMove.dist || 1);
-    x = afterMove.cx + nx * afterMove.allowedRadius;
-    y = afterMove.cy + ny * afterMove.allowedRadius;
+  // Enforce solid road borders unless Fog / Low Grip ("no boundary") or airborne
+  if (!eventModifiers.noBoundary && !eventModifiers.airborne) {
+    const afterMove = findClosestRoadSurface(x, y, map);
+    const margin = afterMove.dist - afterMove.allowedRadius;
+    if (margin > 0) {
+      const nx = (x - afterMove.cx) / (afterMove.dist || 1);
+      const ny = (y - afterMove.cy) / (afterMove.dist || 1);
+      x = afterMove.cx + nx * afterMove.allowedRadius;
+      y = afterMove.cy + ny * afterMove.allowedRadius;
 
-    // Slide smoothly along the road border without sticking
-    const vx = Math.cos(angle) * speed;
-    const vy = Math.sin(angle) * speed;
-    const outwardDot = vx * nx + vy * ny;
-    if (outwardDot > 25) {
-      impactSpeed = outwardDot;
-      collided = true;
+      // Slide smoothly along the road border without sticking
+      const vx = Math.cos(angle) * speed;
+      const vy = Math.sin(angle) * speed;
+      const outwardDot = vx * nx + vy * ny;
+      if (outwardDot > 25) {
+        impactSpeed = outwardDot;
+        collided = true;
+      }
+      speed *= 0.86;
     }
-    speed *= 0.86;
   }
 
   // World bounds
@@ -309,47 +330,70 @@ export function stepCarPhysics(
     collided = true;
   }
 
-  // Buildings collision
-  for (const b of map.buildings) {
-    if (b.kind === 'parking') continue;
-    const res = resolveCircleRect(x, y, CAR_RADIUS, b.x, b.y, b.w, b.h);
-    if (res.hit) {
-      x = res.x;
-      y = res.y;
-      collided = true;
-    }
-  }
-
-  // Trees/Cacti/Rocks/Barriers collision
-  for (const t of map.trees) {
-    const dx = x - t.x;
-    const dy = y - t.y;
-    const minDist = CAR_RADIUS + t.r * (t.kind === 'barrier' ? 0.9 : 0.72);
-    const distSq = dx * dx + dy * dy;
-    if (distSq < minDist * minDist) {
-      const dist = Math.sqrt(distSq) || 0.01;
-      const overlap = minDist - dist;
-      x += (dx / dist) * overlap;
-      y += (dy / dist) * overlap;
-      collided = true;
-    }
-  }
-
-  // Light car-to-car collision
-  for (const other of otherCars) {
-    const dx = x - other.x;
-    const dy = y - other.y;
-    const minDist = CAR_RADIUS * 2;
-    const distSq = dx * dx + dy * dy;
-    if (distSq < minDist * minDist && distSq > 0.0001) {
-      const dist = Math.sqrt(distSq);
-      const overlap = (minDist - dist) * 0.55;
-      x += (dx / dist) * overlap;
-      y += (dy / dist) * overlap;
-      if (Math.abs(speed) > 70) {
-        impactSpeed = Math.max(impactSpeed, Math.abs(speed) * 0.4);
+  // Buildings collision (skip while high airborne)
+  if (!eventModifiers.airborne) {
+    for (const b of map.buildings) {
+      if (b.kind === 'parking') continue;
+      const res = resolveCircleRect(x, y, CAR_RADIUS, b.x, b.y, b.w, b.h);
+      if (res.hit) {
+        x = res.x;
+        y = res.y;
+        collided = true;
       }
-      speed *= 0.85;
+    }
+
+    // Trees/Cacti/Rocks/Barriers collision
+    for (const t of map.trees) {
+      const dx = x - t.x;
+      const dy = y - t.y;
+      const minDist = CAR_RADIUS + t.r * (t.kind === 'barrier' ? 0.9 : 0.72);
+      const distSq = dx * dx + dy * dy;
+      if (distSq < minDist * minDist) {
+        const dist = Math.sqrt(distSq) || 0.01;
+        const overlap = minDist - dist;
+        x += (dx / dist) * overlap;
+        y += (dy / dist) * overlap;
+        collided = true;
+      }
+    }
+
+    // Temporary Road Block barriers
+    if (eventModifiers.roadBlocks && eventModifiers.roadBlocks.length > 0) {
+      for (const rb of eventModifiers.roadBlocks) {
+        const px = -Math.sin(rb.angle);
+        const py = Math.cos(rb.angle);
+        const ax = rb.x - px * rb.halfWidth;
+        const ay = rb.y - py * rb.halfWidth;
+        const bx = rb.x + px * rb.halfWidth;
+        const by = rb.y + py * rb.halfWidth;
+        const seg = closestPointOnSegment(x, y, ax, ay, bx, by);
+        const minDist = CAR_RADIUS + 10;
+        if (seg.dist < minDist) {
+          const dist = seg.dist || 0.01;
+          const overlap = minDist - dist;
+          x += ((x - seg.x) / dist) * overlap;
+          y += ((y - seg.y) / dist) * overlap;
+          collided = true;
+        }
+      }
+    }
+
+    // Light car-to-car collision
+    for (const other of otherCars) {
+      const dx = x - other.x;
+      const dy = y - other.y;
+      const minDist = CAR_RADIUS * 2;
+      const distSq = dx * dx + dy * dy;
+      if (distSq < minDist * minDist && distSq > 0.0001) {
+        const dist = Math.sqrt(distSq);
+        const overlap = (minDist - dist) * 0.55;
+        x += (dx / dist) * overlap;
+        y += (dy / dist) * overlap;
+        if (Math.abs(speed) > 70) {
+          impactSpeed = Math.max(impactSpeed, Math.abs(speed) * 0.4);
+        }
+        speed *= 0.85;
+      }
     }
   }
 

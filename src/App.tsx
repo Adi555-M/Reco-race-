@@ -49,6 +49,7 @@ export default function App() {
     clearNavCallout,
     remotePositionsRef,
     bubblesRef,
+    ghostPosRef,
     createRoom,
     quickPlay,
     joinRoom,
@@ -169,6 +170,7 @@ export default function App() {
           clockOffsetMs={clockOffsetMs}
           remotePositionsRef={remotePositionsRef}
           bubblesRef={bubblesRef}
+          ghostPosRef={ghostPosRef}
           activeEvent={activeEvent}
           toasts={toasts}
           soundEnabled={soundEnabled}
@@ -189,6 +191,7 @@ export default function App() {
         clockOffsetMs={clockOffsetMs}
         remotePositionsRef={remotePositionsRef}
         bubblesRef={bubblesRef}
+        ghostPosRef={ghostPosRef}
         activeEvent={activeEvent}
         toasts={toasts}
         navCallout={navCallout}

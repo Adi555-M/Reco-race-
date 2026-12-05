@@ -92,6 +92,7 @@ export function useGameSocket() {
   // Mutable refs for 60fps Canvas loop without causing React re-renders at 20Hz
   const remotePositionsRef = useRef<Map<string, LivePosition>>(new Map());
   const bubblesRef = useRef<Map<string, LiveBubble>>(new Map());
+  const ghostPosRef = useRef<{ x: number; y: number; angle: number } | null>(null);
 
   const addToast = useCallback((text: string) => {
     const id = Date.now() + Math.random();
@@ -113,6 +114,13 @@ export function useGameSocket() {
         setClockOffsetMs(offset);
         setActiveEvent(msg.room.activeEvent ?? null);
         lastEventIdRef.current = msg.room.activeEvent?.id ?? null;
+        ghostPosRef.current = msg.room.activeEvent?.ghostCar
+          ? {
+              x: msg.room.activeEvent.ghostCar.x,
+              y: msg.room.activeEvent.ghostCar.y,
+              angle: msg.room.activeEvent.ghostCar.angle,
+            }
+          : null;
         setError(null);
 
         const nextMap = new Map<string, LivePosition>();
@@ -141,8 +149,18 @@ export function useGameSocket() {
         if (msg.room.activeEvent?.id && msg.room.activeEvent.id !== lastEventIdRef.current) {
           lastEventIdRef.current = msg.room.activeEvent.id;
           soundEngine.playEventAlert(msg.room.activeEvent.type);
+          if (msg.room.activeEvent.type === 'ghost_car' && msg.room.activeEvent.ghostCar) {
+            ghostPosRef.current = {
+              x: msg.room.activeEvent.ghostCar.x,
+              y: msg.room.activeEvent.ghostCar.y,
+              angle: msg.room.activeEvent.ghostCar.angle,
+            };
+          } else {
+            ghostPosRef.current = null;
+          }
         } else if (!msg.room.activeEvent) {
           lastEventIdRef.current = null;
+          ghostPosRef.current = null;
         }
 
         if (msg.room.phase === 'PREVIEW' || msg.room.phase === 'LOBBY') {
@@ -153,6 +171,7 @@ export function useGameSocket() {
           remotePositionsRef.current = nextMap;
           if (msg.room.phase === 'LOBBY') {
             bubblesRef.current.clear();
+            ghostPosRef.current = null;
           }
         }
       } else if (msg.type === 'race:positions') {
@@ -165,6 +184,9 @@ export function useGameSocket() {
             speed: p.speed,
             honkUntil: p.honkUntil,
           });
+        }
+        if (msg.ghostCar !== undefined) {
+          ghostPosRef.current = msg.ghostCar ?? null;
         }
       } else if (msg.type === 'race:honk') {
         const cur = remotePositionsRef.current.get(msg.playerId);
@@ -188,6 +210,15 @@ export function useGameSocket() {
         clockOffsetRef.current = msg.serverNow - Date.now();
         setClockOffsetMs(clockOffsetRef.current);
         setActiveEvent(msg.event);
+        if (msg.event?.type === 'ghost_car' && msg.event.ghostCar) {
+          ghostPosRef.current = {
+            x: msg.event.ghostCar.x,
+            y: msg.event.ghostCar.y,
+            angle: msg.event.ghostCar.angle,
+          };
+        } else {
+          ghostPosRef.current = null;
+        }
         if (msg.event && msg.event.id !== lastEventIdRef.current) {
           lastEventIdRef.current = msg.event.id;
           soundEngine.playEventAlert(msg.event.type);
@@ -440,6 +471,7 @@ export function useGameSocket() {
     setPlayerId(null);
     setActiveEvent(null);
     bubblesRef.current.clear();
+    ghostPosRef.current = null;
     setError(null);
     setTimeout(() => {
       intentionalLeaveRef.current = false;
@@ -459,6 +491,7 @@ export function useGameSocket() {
     clearNavCallout: () => setNavCallout(null),
     remotePositionsRef,
     bubblesRef,
+    ghostPosRef,
     createRoom,
     quickPlay,
     joinRoom,

@@ -140,17 +140,19 @@ export class CloudRelayClient {
       opened = true;
       clearTimeout(connectGuard);
       this.connected = true;
+      const resumeCode = this.currentCode;
+      const resumeAsHost = this.isHost && Boolean(this.hostRoom);
       this.handlers.onConnectionChange(true);
 
-      if (this.currentCode) {
-        const outTopic = this.outTopic(this.currentCode);
+      if (resumeCode && this.currentCode === resumeCode) {
+        const outTopic = this.outTopic(resumeCode);
         client.subscribe(outTopic, { qos: 0 });
-        if (this.isHost && this.hostRoom) {
-          client.subscribe(this.inTopic(this.currentCode), { qos: 0 });
+        if (resumeAsHost) {
+          client.subscribe(this.inTopic(resumeCode), { qos: 0 });
         } else {
-          this.publishIn(this.currentCode, {
+          this.publishIn(resumeCode, {
             type: 'room:rejoin',
-            code: this.currentCode,
+            code: resumeCode,
             playerId: this.myId,
           });
         }

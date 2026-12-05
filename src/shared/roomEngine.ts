@@ -1,39 +1,72 @@
 import { generateMap } from './mapGen.ts';
 import {
-  ALLOWED_EMOTES,
-  ALLOWED_QUICK_MESSAGES,
+  CAR_COLORS,
   type ActiveRaceEvent,
   type CarType,
   type ClientMessage,
   type ClosestFinishInfo,
+  type FakeFinishSpot,
   type GameMap,
   type GameMode,
   type PlayerInfo,
   type PlayerRole,
   type RaceEventType,
   type RaceResultsSummary,
+  type RoadBlockBarrier,
   type RoomPhase,
   type RoomSnapshot,
   type ServerMessage,
+  type SurgeTrafficCar,
   type TeamId,
 } from './types.ts';
 
 export const MAX_PLAYERS_PER_ROOM = 8;
 export const PREVIEW_DURATION_MS = 10_000;
-export const POST_FIRST_FINISH_GRACE_MS = 45_000;
+export const FINISH_APPROACH_COUNTDOWN_MS = 10_000;
+export const FINISH_APPROACH_RADIUS_M = 100;
 export const PHOTO_FINISH_THRESHOLD_MS = 1500;
 
 export const EVENT_CONFIG: Record<
   RaceEventType,
   { label: string; description: string; durationMs: number }
 > = {
-  fog: { label: 'Dense Fog', description: 'Low visibility ahead!', durationMs: 9000 },
-  low_grip: { label: 'Low Grip', description: 'Slippery roads — steer smooth!', durationMs: 8000 },
+  fog: { label: 'Dense Fog', description: 'Blurry road & no borders!', durationMs: 9000 },
+  low_grip: { label: 'Slippery Road', description: 'Low grip & no borders!', durationMs: 8000 },
   speed_boost: { label: 'Turbo Surge', description: 'Speed boost for everyone!', durationMs: 7000 },
   reverse_controls: {
     label: 'Reverse Controls',
-    description: 'Left & Right flipped!',
+    description: 'Left & Right flipped for 10s!',
+    durationMs: 10_000,
+  },
+  ghost_car: {
+    label: 'Ghost Car!',
+    description: 'Check car color or spelling to spot the fake!',
+    durationMs: 12_000,
+  },
+  traffic_surge: {
+    label: 'Traffic Surge!',
+    description: 'Dodge the AI cars ahead!',
     durationMs: 6000,
+  },
+  fake_finish: {
+    label: 'Fake Finish Ahead!',
+    description: 'Real finish line is further ahead!',
+    durationMs: 12_000,
+  },
+  road_block: {
+    label: 'Road Block!',
+    description: 'Barrier ahead for 3s — steer around!',
+    durationMs: 3000,
+  },
+  swap_positions: {
+    label: 'Swap Positions!',
+    description: 'Two racers just traded places!',
+    durationMs: 4000,
+  },
+  bouncy_cars: {
+    label: 'Bouncy Cars!',
+    description: 'Bounce sky-high to spot Finish — spin 2s on landing!',
+    durationMs: 10_000,
   },
 };
 
@@ -73,6 +106,7 @@ export interface EngineRoom {
   nextEventAt: number | null;
   lastEventType: RaceEventType | null;
   resultsSummary: RaceResultsSummary | null;
+  ghostTargetAngle?: number;
 }
 
 export interface EngineCallbacks {
@@ -108,6 +142,105 @@ export function sanitizeName(raw: string): string {
 export function sanitizeCarType(raw?: string): CarType {
   if (raw === 'open' || raw === 'muscle' || raw === 'buggy') return raw;
   return 'sport';
+}
+
+export function makeMinorTypoName(rawName: string): string {
+  const name = rawName.trim() || 'Racer';
+  const chars = name.split('');
+  // 1. Try swapping two different adjacent letters near the middle/end
+  for (let i = Math.max(1, chars.length - 3); i >= 1; i--) {
+    const a = chars[i];
+    const b = chars[i + 1];
+    if (a && b && /[a-zA-Z]/.test(a) && /[a-zA-Z]/.test(b) && a.toLowerCase() !== b.toLowerCase()) {
+      chars[i] = b;
+      chars[i + 1] = a;
+      return chars.join('');
+    }
+  }
+  // 2. Try swapping one vowel/consonant cleanly
+  const swaps: Record<string, string> = {
+    a: 'e',
+    e: 'a',
+    i: 'y',
+    o: 'u',
+    u: 'o',
+    s: 'z',
+    c: 'k',
+    A: 'E',
+    E: 'A',
+    I: 'Y',
+    O: 'U',
+  };
+  for (let i = 1; i < chars.length; i++) {
+    if (swaps[chars[i]]) {
+      chars[i] = swaps[chars[i]];
+      return chars.join('');
+    }
+  }
+  // 3. Fallback: subtle doubled last letter
+  const last = chars[chars.length - 1];
+  if (chars.length < 16) return `${name}${last}`;
+  return `${name.slice(0, -1)}r`;
+}
+
+export function pickGhostColorId(players: EnginePlayer[], targetColorId: string): string {
+  const used = new Set(players.map((p) => p.colorId));
+  const unused = CAR_COLORS.filter((c) => !used.has(c.id));
+  if (unused.length > 0) {
+    return unused[Math.floor(Math.random() * unused.length)].id;
+  }
+  const diff = CAR_COLORS.filter((c) => c.id !== targetColorId);
+  return (diff[Math.floor(Math.random() * diff.length)] ?? CAR_COLORS[0]).id;
+}
+
+function findRoadAheadSpot(
+  map: GameMap,
+  px: number,
+  py: number,
+  heading: number,
+  aheadDist: number
+): { x: number; y: number; angle: number } {
+  const targetX = Math.max(60, Math.min(map.width - 60, px + Math.cos(heading) * aheadDist));
+  const targetY = Math.max(60, Math.min(map.height - 60, py + Math.sin(heading) * aheadDist));
+
+  let bestDist = Infinity;
+  let bestX = targetX;
+  let bestY = targetY;
+  let bestAngle = heading;
+
+  for (const r of map.roads) {
+    if (r.isShortcut) continue;
+    const dx = r.bx - r.ax;
+    const dy = r.by - r.ay;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq < 100) continue;
+    let t = ((targetX - r.ax) * dx + (targetY - r.ay) * dy) / lenSq;
+    t = Math.max(0.15, Math.min(0.85, t));
+    const cx = r.ax + t * dx;
+    const cy = r.ay + t * dy;
+    const d = Math.hypot(targetX - cx, targetY - cy);
+    if (d < bestDist) {
+      bestDist = d;
+      bestX = cx;
+      bestY = cy;
+      let roadAng = Math.atan2(dy, dx);
+      if (Math.cos(roadAng - heading) < 0) roadAng += Math.PI;
+      bestAngle = roadAng;
+    }
+  }
+
+  return { x: bestX, y: bestY, angle: bestAngle };
+}
+
+function collectDriverClusters(drivers: EnginePlayer[], clusterRadius = 380): EnginePlayer[] {
+  const clusters: EnginePlayer[] = [];
+  for (const d of drivers) {
+    if (!clusters.some((c) => Math.hypot(c.x - d.x, c.y - d.y) < clusterRadius)) {
+      clusters.push(d);
+    }
+    if (clusters.length >= 3) break;
+  }
+  return clusters;
 }
 
 export function serializePlayer(p: EnginePlayer): PlayerInfo {
@@ -184,12 +317,31 @@ export function ensureTeamHasDriver(room: EngineRoom, team: TeamId) {
   }
 }
 
-export function scheduleNextEventAt(now: number): number {
+export function scheduleNextEventAt(now: number, isFirst = false): number {
+  if (isFirst) {
+    return now + 15_000 + Math.floor(Math.random() * 7000);
+  }
   return now + 20_000 + Math.floor(Math.random() * 10_000);
 }
 
-export function pickRandomEventType(lastType: RaceEventType | null): RaceEventType {
-  const all: RaceEventType[] = ['fog', 'low_grip', 'speed_boost', 'reverse_controls'];
+export function pickRandomEventType(
+  lastType: RaceEventType | null,
+  activeDriversCount: number
+): RaceEventType {
+  const all: RaceEventType[] = [
+    'fog',
+    'low_grip',
+    'speed_boost',
+    'reverse_controls',
+    'ghost_car',
+    'traffic_surge',
+    'fake_finish',
+    'road_block',
+    'bouncy_cars',
+  ];
+  if (activeDriversCount >= 2) {
+    all.push('swap_positions');
+  }
   const pool = lastType ? all.filter((t) => t !== lastType) : all;
   return pool[Math.floor(Math.random() * pool.length)];
 }
@@ -461,11 +613,169 @@ export function addPlayerToEngineRoom(
   return { ok: true, player };
 }
 
+function buildTriggeredEvent(
+  room: EngineRoom,
+  type: RaceEventType,
+  now: number,
+  activeDrivers: EnginePlayer[]
+): ActiveRaceEvent {
+  const cfg = EVENT_CONFIG[type];
+  const evt: ActiveRaceEvent = {
+    id: `evt_${now}_${Math.random().toString(36).slice(2, 6)}`,
+    type,
+    label: cfg.label,
+    description: cfg.description,
+    startedAt: now,
+    endsAt: now + cfg.durationMs,
+  };
+
+  const map = room.map;
+  if (!map || activeDrivers.length === 0) return evt;
+
+  if (type === 'ghost_car') {
+    const allPlayers = Array.from(room.players.values());
+    const others = activeDrivers.filter((p) => !p.isHost);
+    const friend =
+      others.length > 0
+        ? others[Math.floor(Math.random() * others.length)]
+        : activeDrivers[Math.floor(Math.random() * activeDrivers.length)];
+    const ghostName = makeMinorTypoName(friend.name);
+    const ghostColor = pickGhostColorId(allPlayers, friend.colorId);
+    const anchor = activeDrivers[Math.floor(Math.random() * activeDrivers.length)];
+    const lateral = (Math.random() < 0.5 ? -1 : 1) * 28;
+    const gx = Math.max(40, Math.min(map.width - 40, anchor.x + Math.cos(anchor.angle) * 70 - Math.sin(anchor.angle) * lateral));
+    const gy = Math.max(40, Math.min(map.height - 40, anchor.y + Math.sin(anchor.angle) * 70 + Math.cos(anchor.angle) * lateral));
+    evt.ghostCar = {
+      name: ghostName,
+      colorId: ghostColor,
+      carType: friend.carType ?? 'sport',
+      x: gx,
+      y: gy,
+      angle: anchor.angle,
+    };
+    evt.description = `Spot the different car color or "${ghostName}" typo!`;
+    room.ghostTargetAngle = anchor.angle;
+  } else if (type === 'traffic_surge') {
+    const clusters = collectDriverClusters(activeDrivers);
+    const surgeCars: SurgeTrafficCar[] = [];
+    for (let ci = 0; ci < clusters.length; ci++) {
+      const d = clusters[ci];
+      const lanes = [-14, 0, 14, -12, 12];
+      const dists = [170, 235, 300, 360, 420];
+      for (let k = 0; k < 5; k++) {
+        const spot = findRoadAheadSpot(map, d.x, d.y, d.angle, dists[k]);
+        const perpX = -Math.sin(spot.angle);
+        const perpY = Math.cos(spot.angle);
+        const oncoming = k % 2 === 1;
+        surgeCars.push({
+          id: `surge_${now}_${ci}_${k}`,
+          x: spot.x + perpX * lanes[k],
+          y: spot.y + perpY * lanes[k],
+          angle: oncoming ? spot.angle + Math.PI : spot.angle,
+          speed: oncoming ? 62 : 28,
+          colorId: CAR_COLORS[(ci * 3 + k) % CAR_COLORS.length].id,
+        });
+      }
+    }
+    evt.surgeCars = surgeCars;
+  } else if (type === 'fake_finish') {
+    const clusters = collectDriverClusters(activeDrivers);
+    const fakeFinishes: FakeFinishSpot[] = [];
+    for (let ci = 0; ci < clusters.length; ci++) {
+      const d = clusters[ci];
+      const spot = findRoadAheadSpot(map, d.x, d.y, d.angle, 230);
+      if (Math.hypot(spot.x - map.destination.x, spot.y - map.destination.y) >= 280) {
+        fakeFinishes.push({
+          id: `fake_${now}_${ci}`,
+          x: spot.x,
+          y: spot.y,
+          r: 36,
+          angle: spot.angle,
+        });
+      }
+    }
+    evt.fakeFinishes = fakeFinishes;
+  } else if (type === 'road_block') {
+    const clusters = collectDriverClusters(activeDrivers);
+    const roadBlocks: RoadBlockBarrier[] = [];
+    for (let ci = 0; ci < clusters.length; ci++) {
+      const d = clusters[ci];
+      const spot = findRoadAheadSpot(map, d.x, d.y, d.angle, 145);
+      if (Math.hypot(spot.x - map.destination.x, spot.y - map.destination.y) >= 110) {
+        roadBlocks.push({
+          id: `rb_${now}_${ci}`,
+          x: spot.x,
+          y: spot.y,
+          angle: spot.angle,
+          halfWidth: 34,
+        });
+      }
+    }
+    evt.roadBlocks = roadBlocks;
+  } else if (type === 'swap_positions' && activeDrivers.length >= 2) {
+    const sorted = [...activeDrivers].sort(
+      (p1, p2) =>
+        Math.hypot(p1.x - map.destination.x, p1.y - map.destination.y) -
+        Math.hypot(p2.x - map.destination.x, p2.y - map.destination.y)
+    );
+    const idxA = Math.random() < 0.6 ? 0 : Math.floor(Math.random() * sorted.length);
+    const remaining = sorted.filter((_, idx) => idx !== idxA);
+    const a = sorted[idxA];
+    const b = remaining[Math.floor(Math.random() * remaining.length)];
+
+    const aPose = { x: a.x, y: a.y, angle: a.angle, speed: a.speed };
+    const bPose = { x: b.x, y: b.y, angle: b.angle, speed: b.speed };
+
+    a.x = bPose.x;
+    a.y = bPose.y;
+    a.angle = bPose.angle;
+    a.speed = bPose.speed;
+
+    b.x = aPose.x;
+    b.y = aPose.y;
+    b.angle = aPose.angle;
+    b.speed = aPose.speed;
+
+    if (room.gameMode === 'team') {
+      for (const mate of room.players.values()) {
+        if (mate.role === 'navigator') {
+          if (mate.team === a.team) {
+            mate.x = a.x;
+            mate.y = a.y;
+            mate.angle = a.angle;
+            mate.speed = a.speed;
+          } else if (mate.team === b.team) {
+            mate.x = b.x;
+            mate.y = b.y;
+            mate.angle = b.angle;
+            mate.speed = b.speed;
+          }
+        }
+      }
+    }
+
+    evt.description = `${a.name} ↔ ${b.name} traded positions!`;
+    evt.swapData = {
+      aId: a.id,
+      aName: a.name,
+      bId: b.id,
+      bName: b.name,
+      targets: {
+        [a.id]: bPose,
+        [b.id]: aPose,
+      },
+    };
+  }
+
+  return evt;
+}
+
 export function stepEngineRoomTick(room: EngineRoom, now: number, cb: EngineCallbacks) {
   if (room.phase === 'PREVIEW' && room.previewEndsAt !== null && now >= room.previewEndsAt) {
     room.phase = 'RACING';
     room.raceStartedAt = now;
-    room.nextEventAt = scheduleNextEventAt(now);
+    room.roundEndsAt = null;
+    room.nextEventAt = scheduleNextEventAt(now, true);
     cb.onPhaseChanged?.(room);
     cb.broadcastRoomState(room);
     return;
@@ -477,9 +787,28 @@ export function stepEngineRoomTick(room: EngineRoom, now: number, cb: EngineCall
       return;
     }
 
+    // Start short 10s countdown only once an active driver reaches <= 100m from the finish line
+    if (room.map && room.roundEndsAt === null) {
+      const anyNearFinish = Array.from(room.players.values()).some(
+        (p) =>
+          p.connected &&
+          p.finishedAt === null &&
+          (p.role ?? 'driver') !== 'navigator' &&
+          Math.hypot(p.x - room.map!.destination.x, p.y - room.map!.destination.y) <= FINISH_APPROACH_RADIUS_M
+      );
+      if (anyNearFinish) {
+        room.roundEndsAt = now + FINISH_APPROACH_COUNTDOWN_MS;
+        cb.broadcastRoomState(room);
+      }
+    }
+
+    const activeDrivers = Array.from(room.players.values()).filter(
+      (p) => p.connected && p.finishedAt === null && (room.gameMode !== 'team' || (p.role ?? 'driver') === 'driver')
+    );
+
     if (room.activeEvent && now >= room.activeEvent.endsAt) {
       room.activeEvent = null;
-      room.nextEventAt = scheduleNextEventAt(now);
+      room.nextEventAt = scheduleNextEventAt(now, false);
       cb.broadcastMessage(room, { type: 'race:event', event: null, serverNow: now });
     } else if (
       !room.activeEvent &&
@@ -487,23 +816,36 @@ export function stepEngineRoomTick(room: EngineRoom, now: number, cb: EngineCall
       now >= room.nextEventAt &&
       room.finishCounter === 0
     ) {
-      const type = pickRandomEventType(room.lastEventType);
-      const cfg = EVENT_CONFIG[type];
+      const type = pickRandomEventType(room.lastEventType, activeDrivers.length);
       room.lastEventType = type;
       room.nextEventAt = null;
-      room.activeEvent = {
-        id: `evt_${now}_${Math.random().toString(36).slice(2, 6)}`,
-        type,
-        label: cfg.label,
-        description: cfg.description,
-        startedAt: now,
-        endsAt: now + cfg.durationMs,
-      };
+      room.activeEvent = buildTriggeredEvent(room, type, now, activeDrivers);
       cb.broadcastMessage(room, {
         type: 'race:event',
         event: room.activeEvent,
         serverNow: now,
       });
+    }
+
+    // Advance Ghost Car if active (no road boundaries, races toward destination while weaving)
+    let ghostPose: { x: number; y: number; angle: number } | null = null;
+    if (room.activeEvent?.type === 'ghost_car' && room.activeEvent.ghostCar && room.map) {
+      const g = room.activeEvent.ghostCar;
+      const toDest = Math.atan2(room.map.destination.y - g.y, room.map.destination.x - g.x);
+      const weave = Math.sin(now * 0.0024) * 0.45;
+      const targetAng = toDest + weave;
+      let diff = targetAng - g.angle;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      g.angle += diff * 0.14;
+      const gSpeed = 114;
+      g.x = Math.max(24, Math.min(room.map.width - 24, g.x + Math.cos(g.angle) * gSpeed * 0.05));
+      g.y = Math.max(24, Math.min(room.map.height - 24, g.y + Math.sin(g.angle) * gSpeed * 0.05));
+      ghostPose = {
+        x: Math.round(g.x * 10) / 10,
+        y: Math.round(g.y * 10) / 10,
+        angle: Math.round(g.angle * 1000) / 1000,
+      };
     }
 
     const positions = Array.from(room.players.values()).map((p) => ({
@@ -518,6 +860,7 @@ export function stepEngineRoomTick(room: EngineRoom, now: number, cb: EngineCall
       type: 'race:positions',
       serverNow: now,
       players: positions,
+      ghostCar: ghostPose,
     });
   }
 }
@@ -638,7 +981,7 @@ export function applyEngineClientMessage(
       const now = Date.now();
       if (player.lastBubbleSentAt && now - player.lastBubbleSentAt < 600) return;
       const emote = String(msg.emote || '');
-      if (!(ALLOWED_EMOTES as readonly string[]).includes(emote)) return;
+      if (!emote || emote.length > 8) return;
       player.lastBubbleSentAt = now;
       const until = now + 3000;
       player.bubbleKind = 'emote';
@@ -658,10 +1001,10 @@ export function applyEngineClientMessage(
       if (room.phase !== 'RACING' && room.phase !== 'PREVIEW') return;
       const now = Date.now();
       if (player.lastBubbleSentAt && now - player.lastBubbleSentAt < 600) return;
-      const message = String(msg.message || '');
-      if (!(ALLOWED_QUICK_MESSAGES as readonly string[]).includes(message)) return;
+      const message = String(msg.message || '').trim().replace(/\s+/g, ' ').slice(0, 36);
+      if (!message) return;
       player.lastBubbleSentAt = now;
-      const until = now + 3500;
+      const until = now + 3800;
       player.bubbleKind = 'chat';
       player.bubbleText = message;
       player.bubbleUntil = until;
@@ -711,7 +1054,7 @@ export function applyEngineClientMessage(
           }
         }
         if (room.finishCounter === 1 && room.roundEndsAt === null) {
-          room.roundEndsAt = now + POST_FIRST_FINISH_GRACE_MS;
+          room.roundEndsAt = now + FINISH_APPROACH_COUNTDOWN_MS;
         }
         cb.broadcastMessage(room, {
           type: 'race:player_finished',
